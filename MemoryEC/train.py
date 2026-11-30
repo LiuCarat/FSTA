@@ -74,14 +74,14 @@ def run_epoch(
                     memory_logits.reshape(-1, 4),
                     relation_target.reshape(-1),
                 )
-                objective_loss = relation_loss + lambda_memory * memory_loss
-                bce_loss = masked_bce_loss(logits, adj)
-                loss = objective_loss if training else bce_loss
+                loss_edge = masked_bce_loss(logits, adj)
+                objective_loss = relation_loss + lambda_memory * memory_loss + loss_edge
+                loss = objective_loss if training else loss_edge
                 pair_count = bold.shape[0] * source.numel()
                 loss_totals["relation_loss"] += float(relation_loss.detach()) * pair_count
                 loss_totals["memory_loss"] += float(memory_loss.detach()) * pair_count
+                loss_totals["loss_edge"] += float(loss_edge.detach()) * pair_count
                 loss_totals["objective_loss"] += float(objective_loss.detach()) * pair_count
-                loss_totals["bce_loss"] += float(bce_loss.detach()) * pair_count
                 total_pairs += pair_count
                 usage = aux["memory_weights"][:, source, target].mean(dim=(0, 1, 2))
                 if slot_usage is None:
@@ -230,6 +230,7 @@ def train(arguments: argparse.Namespace) -> None:
                 message += (
                     f" relation={train_metrics['relation_loss']:.4f}"
                     f" memory={train_metrics['memory_loss']:.4f}"
+                    f" edge={train_metrics['loss_edge']:.4f}"
                 )
             print(message, flush=True)
 

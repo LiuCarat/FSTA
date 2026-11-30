@@ -103,7 +103,11 @@ def train_full_simulation(
             args.lambda_memory,
         )
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
-            print(f"repeat={repeat:02d} epoch={epoch:03d} train_loss={train_loss:.4f}", flush=True)
+            print(
+                f"repeat={repeat:02d} epoch={epoch:03d} train_loss={train_loss:.4f} "
+                f"loss_edge={train_metrics['loss_edge']:.4f}",
+                flush=True,
+            )
     torch.save(
         {
             "model_state": model.state_dict(),
@@ -309,16 +313,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hemisphere", choices=("left", "right", "both"), default="both")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
 
-    parser.add_argument("--hidden-dim", type=int, default=32)
-    parser.add_argument("--memory-slots", type=int, default=128)
+    parser.add_argument("--hidden-dim", type=int, default=64) #64
+    parser.add_argument("--memory-slots", type=int, default=128) #128
     parser.add_argument("--memory-temperature", type=float, default=1.0)
     parser.add_argument("--attention-heads", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=300)
-    parser.add_argument("--lambda-memory", type=float, default=0.1)
+    parser.add_argument("--epochs", type=int, default=300) #300
+    parser.add_argument("--lambda-memory", type=float, default=0.3) #0.1
     parser.add_argument("--fsta-ratio", type=float, default=0.3)
     args = parser.parse_args(argv)
     return args
