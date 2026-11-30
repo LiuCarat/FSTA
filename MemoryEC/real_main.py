@@ -27,8 +27,8 @@ MODEL_TYPE = "st_pair_memory"
 TRAIN_KEYS = (
     "hidden_dim", "memory_slots", "memory_temperature", "attention_heads",
     "dropout", "learning_rate", "weight_decay", "batch_size", "epochs", "lambda_memory",
-    "query_mode", "max_lag", "interaction_dim", "interaction_lags", "use_edge_loss",
-    "decoder_mode",
+    "query_mode", "max_lag", "interaction_dim", "interaction_lags", "decoder_mode",
+    "checkpoint_selection", "patience", "min_delta",
 )
 
 
@@ -44,13 +44,12 @@ def write_csv(rows: list[dict], path: Path) -> None:
 def experiment_name(args: argparse.Namespace) -> str:
     name = f"all_simulations_to_mtlnet_{MODEL_TYPE}_{args.query_mode}_r{len(args.seeds)}"
     name += f"_{args.decoder_mode}"
+    name += f"_{args.checkpoint_selection}"
     if args.query_mode in ("legacy", "lag", "hybrid"):
         name += f"_lag{args.max_lag}"
     if args.query_mode in ("interaction", "hybrid"):
         lags = "-".join(map(str, args.interaction_lags))
         name += f"_i{args.interaction_dim}_lags{lags}"
-    if not args.use_edge_loss:
-        name += "_noedge"
     if args.memory_temperature != 1.0:
         name += f"_tau{args.memory_temperature:g}"
     return name
@@ -65,6 +64,10 @@ def load_checkpoint(path: Path, device: str) -> MemoryEC:
     model = MemoryEC(**checkpoint["model_config"]).to(device)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     return model
+
+
+def checkpoint_path(repeat_dir: Path, selection: str) -> Path:
+    return repeat_dir / f"{MODEL_TYPE}_{selection}.pt"
 
 
 def all_simulation_scenes() -> list[str]:
@@ -106,7 +109,10 @@ def train_full_simulation(
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
-    checkpoint_path = repeat_dir / f"{MODEL_TYPE}_final.pt"
+    selected_path = checkpoint_path(repeat_dir, args.checkpoint_selection)
+    best_loss = float("inf")
+    best_epoch = 0
+    stale_epochs = 0
     for epoch in range(1, args.epochs + 1):
         if hasattr(loader.batch_sampler, "set_epoch"):
             loader.batch_sampler.set_epoch(epoch)
@@ -116,7 +122,7 @@ def train_full_simulation(
             torch.device(args.device),
             optimizer,
             args.lambda_memory,
-            args.use_edge_loss,
+            True,
         )
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
             print(
@@ -124,14 +130,32 @@ def train_full_simulation(
                 f"loss_edge={train_metrics['loss_edge']:.4f}",
                 flush=True,
             )
-    torch.save(
-        {
+        checkpoint = {
             "model_state": model.state_dict(),
             "model_config": model.config(),
+            "epoch": epoch,
+            "selection": args.checkpoint_selection,
+            "selection_metric": "training_total_loss",
+            "training_loss": train_loss,
             "training_metrics": train_metrics,
-        },
-        checkpoint_path,
-    )
+        }
+        if args.checkpoint_selection == "best":
+            if train_loss < best_loss - args.min_delta:
+                best_loss = train_loss
+                best_epoch = epoch
+                stale_epochs = 0
+                torch.save(checkpoint, selected_path)
+            else:
+                stale_epochs += 1
+                if stale_epochs >= args.patience:
+                    print(
+                        f"repeat={repeat:02d} early_stop epoch={epoch:03d} "
+                        f"best_epoch={best_epoch:03d} best_loss={best_loss:.4f}",
+                        flush=True,
+                    )
+                    break
+        elif epoch == args.epochs:
+            torch.save(checkpoint, selected_path)
 
 
 def infer_mtlnet_subjects(
@@ -247,8 +271,11 @@ def infer_repeat(
     repeat: int,
     expected_seed: int,
 ) -> dict:
-    checkpoint_path = directory / f"repeat_{repeat:02d}" / f"{MODEL_TYPE}_final.pt"
-    model = load_checkpoint(checkpoint_path, args.device)
+    selected_path = checkpoint_path(
+        directory / f"repeat_{repeat:02d}",
+        args.checkpoint_selection,
+    )
+    model = load_checkpoint(selected_path, args.device)
     inference_dir = directory / "inference" / f"repeat_{repeat:02d}"
     inference_dir.mkdir(parents=True, exist_ok=True)
     summaries = []
@@ -338,15 +365,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=300) #300
-    parser.add_argument("--lambda-memory", type=float, default=0.3) #0.1
+    parser.add_argument("--checkpoint-selection", choices=("final", "best"), default="best")
+    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--min-delta", type=float, default=1e-5)
+    parser.add_argument("--lambda-memory", type=float, default=0.3) #0.3
     parser.add_argument("--fsta-ratio", type=float, default=0.3)
 
     parser.add_argument("--query-mode", choices=("legacy", "lag", "interaction", "hybrid"), default="hybrid")
     parser.add_argument("--decoder-mode", choices=("legacy", "relation_heads"), default="relation_heads")
     parser.add_argument("--max-lag", type=int, default=5)
-    parser.add_argument("--interaction-dim", type=int, default=32)
+    parser.add_argument("--interaction-dim", type=int, default=16)
     parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument("--use-edge-loss", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     return args
 
