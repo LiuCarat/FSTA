@@ -68,8 +68,10 @@ class KeyValueMemory(nn.Module):
             return {}
         assignment = self.relation_assignment.softmax(dim=-1)
         return {
+            "relation_names": ["null", "directed", "reciprocal"],
             "relation_assignment_logits": self.relation_assignment.detach().cpu().tolist(),
             "relation_assignment": assignment.detach().cpu().tolist(),
+            "slot_assignment_distribution": assignment.detach().cpu().tolist(),
             "effective_memory_capacity": assignment.sum(dim=0).detach().cpu().tolist(),
         }
 

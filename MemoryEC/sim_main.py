@@ -37,6 +37,8 @@ CONSOLE_METRICS = {
 TRAIN_KEYS = (
     "hidden_dim", "memory_slots", "memory_temperature", "attention_heads", "dropout", "learning_rate",
     "weight_decay", "batch_size", "epochs", "patience", "min_delta", "lambda_memory",
+    "query_mode", "max_lag", "interaction_dim", "interaction_lags", "use_edge_loss",
+    "decoder_mode",
 )
 LABELS = {
     "st_no_memory": "No Memory", "st_global_memory": "Global Memory",
@@ -65,7 +67,15 @@ def read_validation_selection(path: Path) -> dict:
 
 
 def experiment_name(mode: str, args: argparse.Namespace) -> str:
-    name = f"cv_{mode}_{args.model_type}_r{len(args.seeds)}"
+    name = f"cv_{mode}_{args.model_type}_{args.query_mode}_r{len(args.seeds)}"
+    name += f"_{args.decoder_mode}"
+    if args.query_mode in ("legacy", "lag", "hybrid"):
+        name += f"_lag{args.max_lag}"
+    if args.query_mode in ("interaction", "hybrid"):
+        lags = "-".join(map(str, args.interaction_lags))
+        name += f"_i{args.interaction_dim}_lags{lags}"
+    if not args.use_edge_loss:
+        name += "_noedge"
     if args.memory_temperature != 1.0:
         name += f"_tau{args.memory_temperature:g}"
     return name
@@ -414,9 +424,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--min-delta", type=float, default=1e-5) #早停判断中，验证损失需要降低的最小幅度
     parser.add_argument("--lambda-memory", type=float, default=0.1)
-    parser.add_argument("--threshold-method", choices=("ratio", "validation"), default="ratio")
     parser.add_argument("--fsta-ratio", type=float, default=0.5)
-    
+    parser.add_argument("--threshold-method", choices=("ratio", "validation"), default="ratio")
+
+    parser.add_argument("--query-mode", choices=("legacy", "lag", "interaction", "hybrid"), default="hybrid")
+    parser.add_argument("--decoder-mode", choices=("legacy", "relation_heads"), default="relation_heads")
+    parser.add_argument("--max-lag", type=int, default=5)
+    parser.add_argument("--interaction-dim", type=int, default=16)
+    parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--use-edge-loss", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     return args
 

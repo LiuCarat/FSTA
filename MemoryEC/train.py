@@ -41,6 +41,7 @@ def run_epoch(
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
     lambda_memory: float = 0.1,
+    use_edge_loss: bool = True,
 ) -> tuple[float, dict]:
     training = optimizer is not None
     model.train(training)
@@ -75,7 +76,9 @@ def run_epoch(
                     relation_target.reshape(-1),
                 )
                 loss_edge = masked_bce_loss(logits, adj)
-                objective_loss = relation_loss + lambda_memory * memory_loss + loss_edge
+                objective_loss = relation_loss + lambda_memory * memory_loss
+                if use_edge_loss:
+                    objective_loss = objective_loss + loss_edge
                 loss = objective_loss if training else loss_edge
                 pair_count = bold.shape[0] * source.numel()
                 loss_totals["relation_loss"] += float(relation_loss.detach()) * pair_count
@@ -83,7 +86,7 @@ def run_epoch(
                 loss_totals["loss_edge"] += float(loss_edge.detach()) * pair_count
                 loss_totals["objective_loss"] += float(objective_loss.detach()) * pair_count
                 total_pairs += pair_count
-                usage = aux["memory_weights"][:, source, target].mean(dim=(0, 1, 2))
+                usage = aux["memory_weights"][:, source, target].mean(dim=(0, 1))
                 if slot_usage is None:
                     slot_usage = usage.detach() * pair_count
                 else:
@@ -112,7 +115,17 @@ def run_epoch(
     metrics: dict = {}
     if model.model_type == "st_pair_memory":
         metrics.update({name: value / total_pairs for name, value in loss_totals.items()})
-        metrics["slot_retrieval_utilization"] = (slot_usage / total_pairs).cpu().tolist()
+        relation_usage = slot_usage / total_pairs
+        named_usage = {
+            "null_slot_utilization": relation_usage[0],
+            "directed_slot_utilization": relation_usage[1:3].mean(dim=0),
+            "reciprocal_slot_utilization": relation_usage[3],
+        }
+        metrics.update({name: value.cpu().tolist() for name, value in named_usage.items()})
+        candidate_usage = torch.stack(tuple(named_usage.values()))
+        metrics["retrieval_distribution_l1"] = torch.cdist(
+            candidate_usage, candidate_usage, p=1
+        ).cpu().tolist()
         metrics.update(model.memory.assignment_statistics())
     else:
         metrics["bce_loss"] = total_loss / total_edges
@@ -175,8 +188,14 @@ def train(arguments: argparse.Namespace) -> None:
         memory_temperature=arguments.memory_temperature,
         attention_heads=arguments.attention_heads,
         dropout=arguments.dropout,
+        query_mode=getattr(arguments, "query_mode", "legacy"),
+        max_lag=getattr(arguments, "max_lag", 3),
+        interaction_dim=getattr(arguments, "interaction_dim", 16),
+        interaction_lags=getattr(arguments, "interaction_lags", (1, 2, 3)),
+        decoder_mode=getattr(arguments, "decoder_mode", "legacy"),
     ).to(device)
     lambda_memory = getattr(arguments, "lambda_memory", 0.1)
+    use_edge_loss = getattr(arguments, "use_edge_loss", True)
     parameter_count = count_parameters(model)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -205,12 +224,14 @@ def train(arguments: argparse.Namespace) -> None:
             device,
             optimizer,
             lambda_memory,
+            use_edge_loss,
         )
         val_loss, val_metrics = run_epoch(
             model,
             val_loader,
             device,
             lambda_memory=lambda_memory,
+            use_edge_loss=use_edge_loss,
         )
         record = {
             "epoch": epoch,

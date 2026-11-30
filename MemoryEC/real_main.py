@@ -27,6 +27,8 @@ MODEL_TYPE = "st_pair_memory"
 TRAIN_KEYS = (
     "hidden_dim", "memory_slots", "memory_temperature", "attention_heads",
     "dropout", "learning_rate", "weight_decay", "batch_size", "epochs", "lambda_memory",
+    "query_mode", "max_lag", "interaction_dim", "interaction_lags", "use_edge_loss",
+    "decoder_mode",
 )
 
 
@@ -40,7 +42,15 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 
 def experiment_name(args: argparse.Namespace) -> str:
-    name = f"all_simulations_to_mtlnet_{MODEL_TYPE}_r{len(args.seeds)}"
+    name = f"all_simulations_to_mtlnet_{MODEL_TYPE}_{args.query_mode}_r{len(args.seeds)}"
+    name += f"_{args.decoder_mode}"
+    if args.query_mode in ("legacy", "lag", "hybrid"):
+        name += f"_lag{args.max_lag}"
+    if args.query_mode in ("interaction", "hybrid"):
+        lags = "-".join(map(str, args.interaction_lags))
+        name += f"_i{args.interaction_dim}_lags{lags}"
+    if not args.use_edge_loss:
+        name += "_noedge"
     if args.memory_temperature != 1.0:
         name += f"_tau{args.memory_temperature:g}"
     return name
@@ -85,6 +95,11 @@ def train_full_simulation(
         memory_temperature=args.memory_temperature,
         attention_heads=args.attention_heads,
         dropout=args.dropout,
+        query_mode=args.query_mode,
+        max_lag=args.max_lag,
+        interaction_dim=args.interaction_dim,
+        interaction_lags=args.interaction_lags,
+        decoder_mode=args.decoder_mode,
     ).to(args.device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -101,6 +116,7 @@ def train_full_simulation(
             torch.device(args.device),
             optimizer,
             args.lambda_memory,
+            args.use_edge_loss,
         )
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
             print(
@@ -324,6 +340,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=300) #300
     parser.add_argument("--lambda-memory", type=float, default=0.3) #0.1
     parser.add_argument("--fsta-ratio", type=float, default=0.3)
+
+    parser.add_argument("--query-mode", choices=("legacy", "lag", "interaction", "hybrid"), default="hybrid")
+    parser.add_argument("--decoder-mode", choices=("legacy", "relation_heads"), default="relation_heads")
+    parser.add_argument("--max-lag", type=int, default=5)
+    parser.add_argument("--interaction-dim", type=int, default=32)
+    parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--use-edge-loss", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     return args
 

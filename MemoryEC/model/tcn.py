@@ -38,9 +38,21 @@ class SharedTCN(nn.Module):
             TemporalBlock(hidden_dim, dilation=2, dropout=dropout),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        return_high_resolution: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         batch, _, nodes = x.shape
         x = x.permute(0, 2, 1).reshape(batch * nodes, 1, x.shape[1])
-        x = self.blocks(self.input_projection(x))
+        high_resolution = self.input_projection(x)
+        x = self.blocks(high_resolution)
         time = x.shape[-1]
-        return x.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
+        output = x.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
+        if not return_high_resolution:
+            return output
+        high_time = high_resolution.shape[-1]
+        high_resolution = high_resolution.reshape(
+            batch, nodes, -1, high_time
+        ).permute(0, 3, 1, 2)
+        return output, high_resolution
