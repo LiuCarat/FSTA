@@ -280,22 +280,13 @@ def infer_repeat(
     inference_dir.mkdir(parents=True, exist_ok=True)
     summaries = []
     for side in selected_hemispheres(args.hemisphere):
-        subject_probability, group_probability, reference, roi_names, subject_ids = infer_mtlnet_subjects(
+        subject_probability, group_probability, reference, roi_names, _ = infer_mtlnet_subjects(
             model, side, args
         )
         threshold = adaptive_threshold(group_probability, args.fsta_ratio)
         group_binary = (group_probability >= threshold).astype(np.uint8)
         np.fill_diagonal(group_binary, 0)
         edge_rows = reference_edge_rows(group_binary, reference, group_probability, roi_names)
-        np.savez_compressed(
-            inference_dir / f"{side}_ec_predictions.npz",
-            subject_probability=subject_probability,
-            group_probability=group_probability,
-            group_binary=group_binary,
-            roi_names=roi_names,
-            subject_ids=subject_ids,
-            threshold=np.asarray(threshold),
-        )
         write_csv(edge_rows, inference_dir / f"{side}_reference_edge_comparison.csv")
         save_reference_comparison_figure(
             edge_rows,
@@ -364,7 +355,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=300) #300
+    parser.add_argument("--epochs", type=int, default=500) #300
     parser.add_argument("--checkpoint-selection", choices=("final", "best"), default="best")
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--min-delta", type=float, default=1e-5)
@@ -374,7 +365,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--query-mode", choices=("legacy", "lag", "interaction", "hybrid"), default="hybrid")
     parser.add_argument("--decoder-mode", choices=("legacy", "relation_heads"), default="relation_heads")
     parser.add_argument("--max-lag", type=int, default=5)
-    parser.add_argument("--interaction-dim", type=int, default=16)
+    parser.add_argument("--interaction-dim", type=int, default=16) #16
     parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
     args = parser.parse_args(argv)
     return args

@@ -408,7 +408,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model-type", choices=("st_no_memory", "st_global_memory", "st_pair_memory"), default="st_pair_memory")
     parser.add_argument("--fold", type=int, choices=range(1, 10))
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42]) # , 43, 44
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44]) # , 43, 44
 
     parser.add_argument("--hidden-dim", type=int, default=32)
     parser.add_argument("--memory-slots", type=int, default=16)
