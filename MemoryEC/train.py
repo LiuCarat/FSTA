@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from MemoryEC.augmentation import build_temporal_smoothing
 from MemoryEC.data.simulation.loader import make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.utils import (
@@ -42,6 +43,7 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     lambda_memory: float = 0.1,
     use_edge_loss: bool = True,
+    temporal_smoothing=None,
 ) -> tuple[float, dict]:
     training = optimizer is not None
     model.train(training)
@@ -58,6 +60,8 @@ def run_epoch(
         for batch in loader:
             bold = batch["bold"].to(device)
             adj = batch["adj"].to(device)
+            if training and temporal_smoothing is not None:
+                bold = temporal_smoothing(bold)
             if model.model_type == "st_pair_memory":
                 logits, aux = model(bold, return_aux=True)
                 nodes = adj.shape[-1]
@@ -196,6 +200,11 @@ def train(arguments: argparse.Namespace) -> None:
     ).to(device)
     lambda_memory = getattr(arguments, "lambda_memory", 0.1)
     use_edge_loss = getattr(arguments, "use_edge_loss", True)
+    temporal_smoothing = build_temporal_smoothing(
+        arguments,
+        arguments.seed,
+        device,
+    )
     parameter_count = count_parameters(model)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -225,6 +234,7 @@ def train(arguments: argparse.Namespace) -> None:
             optimizer,
             lambda_memory,
             use_edge_loss,
+            temporal_smoothing,
         )
         val_loss, val_metrics = run_epoch(
             model,

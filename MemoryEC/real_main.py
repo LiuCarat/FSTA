@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 import torch
 
+from MemoryEC.augmentation import build_temporal_smoothing
 from MemoryEC.data.real.loader import load_mtlnet
 from MemoryEC.data.simulation.loader import SPLITS_PATH, load_splits, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
@@ -29,6 +30,7 @@ TRAIN_KEYS = (
     "dropout", "learning_rate", "weight_decay", "batch_size", "epochs", "lambda_memory",
     "query_mode", "max_lag", "interaction_dim", "interaction_lags", "decoder_mode",
     "checkpoint_selection", "patience", "min_delta",
+    "use_temporal_smoothing", "smoothing_prob", "smoothing_min", "smoothing_max",
 )
 
 
@@ -52,6 +54,8 @@ def experiment_name(args: argparse.Namespace) -> str:
         name += f"_i{args.interaction_dim}_lags{lags}"
     if args.memory_temperature != 1.0:
         name += f"_tau{args.memory_temperature:g}"
+    if args.use_temporal_smoothing:
+        name += "_smooth"
     return name
 
 
@@ -109,6 +113,11 @@ def train_full_simulation(
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
+    temporal_smoothing = build_temporal_smoothing(
+        args,
+        seed,
+        torch.device(args.device),
+    )
     selected_path = checkpoint_path(repeat_dir, args.checkpoint_selection)
     best_loss = float("inf")
     best_epoch = 0
@@ -123,6 +132,7 @@ def train_full_simulation(
             optimizer,
             args.lambda_memory,
             True,
+            temporal_smoothing,
         )
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
             print(
@@ -367,6 +377,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-lag", type=int, default=5)
     parser.add_argument("--interaction-dim", type=int, default=16) #16
     parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
+
+    parser.add_argument("--use-temporal-smoothing", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--smoothing-prob", type=float, default=0.4) #0.4
+    parser.add_argument("--smoothing-min", type=float, default=0.15) #0.15
+    parser.add_argument("--smoothing-max", type=float, default=0.35) #0.35
     args = parser.parse_args(argv)
     return args
 
