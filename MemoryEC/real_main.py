@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import shutil
 import sys
 from pathlib import Path
@@ -24,7 +23,7 @@ from MemoryEC.utils import adaptive_threshold, configure_determinism, print_run_
 
 ROOT = Path(__file__).resolve().parent
 OUTPUTS = ROOT / "outputs" / "real"
-MODEL_TYPE = "st_pair_memory"
+MODEL_NAME = "MemoryEC"
 TRAIN_KEYS = (
     "hidden_dim", "memory_slots", "attention_heads",
     "dropout", "learning_rate", "batch_size", "epochs", "lambda_memory",
@@ -44,7 +43,7 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 
 def experiment_name(args: argparse.Namespace) -> str:
-    name = f"all_simulations_to_mtlnet_{MODEL_TYPE}_hybrid_r{len(args.seeds)}_relation_heads"
+    name = f"all_simulations_to_mtlnet_{MODEL_NAME}_hybrid_r{len(args.seeds)}_relation_heads"
     name += f"_{args.checkpoint_selection}"
     name += f"_lag{args.max_lag}"
     lags = "-".join(map(str, args.interaction_lags))
@@ -66,7 +65,7 @@ def load_checkpoint(path: Path, device: str) -> MemoryEC:
 
 
 def checkpoint_path(repeat_dir: Path, selection: str) -> Path:
-    return repeat_dir / f"{MODEL_TYPE}_{selection}.pt"
+    return repeat_dir / f"{MODEL_NAME}_{selection}.pt"
 
 
 def all_simulation_scenes() -> list[str]:
@@ -92,7 +91,7 @@ def train_full_simulation(
         scenes=scenes,
     )
     model = MemoryEC(
-        model_type=MODEL_TYPE,
+        model_type=MODEL_NAME,
         hidden_dim=args.hidden_dim,
         memory_slots=args.memory_slots,
         attention_heads=args.attention_heads,
@@ -350,7 +349,6 @@ def config(args: argparse.Namespace) -> dict:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("train", "infer", "all"), default="all")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--hemisphere", choices=("left", "right", "both"), default="both")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
@@ -388,33 +386,21 @@ def main(args: argparse.Namespace | None = None) -> None:
     config_path = directory / "config.json"
     expected_config = config(args)
 
-    if args.mode in {"train", "all"}:
-        if directory.exists():
-            shutil.rmtree(directory)
-        directory.mkdir(parents=True)
-        save_json(expected_config, config_path)
-        scenes = expected_config["simulation_scenes"]
-        for repeat, seed in enumerate(expected_config["seeds"], 1):
-            repeat_dir = directory / f"repeat_{repeat:02d}"
-            repeat_dir.mkdir(parents=True)
-            print(
-                f"\nRepeat {repeat}/{len(args.seeds)}, seed={seed}: "
-                f"training on all {len(scenes)} simulation scenes",
-                flush=True,
-            )
-            train_full_simulation(args, repeat, seed, repeat_dir, scenes)
-    else:
-        if not config_path.is_file():
-            raise FileNotFoundError(f"No trained MTLnet transfer experiment found: {directory}")
-        saved_config = json.loads(config_path.read_text(encoding="utf-8"))
-        for key in list(saved_config):
-            if key.endswith("_ratio"):
-                saved_config["ratio"] = saved_config.pop(key)
-        if saved_config != expected_config:
-            raise ValueError(f"Existing experiment configuration differs: {config_path}")
-
-    if args.mode in {"infer", "all"}:
-        infer_all_repeats(directory, args)
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(parents=True)
+    save_json(expected_config, config_path)
+    scenes = expected_config["simulation_scenes"]
+    for repeat, seed in enumerate(expected_config["seeds"], 1):
+        repeat_dir = directory / f"repeat_{repeat:02d}"
+        repeat_dir.mkdir(parents=True)
+        print(
+            f"\nRepeat {repeat}/{len(args.seeds)}, seed={seed}: "
+            f"training on all {len(scenes)} simulation scenes",
+            flush=True,
+        )
+        train_full_simulation(args, repeat, seed, repeat_dir, scenes)
+    infer_all_repeats(directory, args)
 
 
 if __name__ == "__main__":

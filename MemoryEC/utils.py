@@ -11,9 +11,6 @@ import numpy as np
 import torch
 
 
-MODEL_TYPES = ("st_no_memory", "st_global_memory", "st_pair_memory")
-
-
 def configure_determinism() -> None:
     """Configure deterministic kernels before initializing a CUDA context."""
     workspace = os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")

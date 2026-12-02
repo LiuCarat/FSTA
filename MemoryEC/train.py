@@ -62,7 +62,7 @@ def run_epoch(
             adj = batch["adj"].to(device)
             if training and temporal_smoothing is not None:
                 bold = temporal_smoothing(bold)
-            if model.model_type == "st_pair_memory":
+            if model.memory_mode == "pair":
                 logits, aux = model(bold, return_aux=True)
                 nodes = adj.shape[-1]
                 source, target = torch.triu_indices(nodes, nodes, offset=1, device=device)
@@ -117,7 +117,7 @@ def run_epoch(
                     scene_targets[scene] = targets[index]
 
     metrics: dict = {}
-    if model.model_type == "st_pair_memory":
+    if model.memory_mode == "pair":
         metrics.update({name: value / total_pairs for name, value in loss_totals.items()})
         relation_usage = slot_usage / total_pairs
         named_usage = {
@@ -254,7 +254,7 @@ def train(arguments: argparse.Namespace) -> None:
                 f"epoch={epoch:03d} train_loss={train_loss:.4f} "
                 f"val_bce={val_loss:.4f} val_f1={val_metrics['directed_f1']:.4f}"
             )
-            if arguments.model_type == "st_pair_memory":
+            if model.memory_mode == "pair":
                 message += (
                     f" relation={train_metrics['relation_loss']:.4f}"
                     f" memory={train_metrics['memory_loss']:.4f}"

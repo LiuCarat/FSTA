@@ -12,6 +12,7 @@ from MemoryEC.utils import normalize_per_roi
 
 
 MEMORY_MODES = {
+    "MemoryEC": "pair",
     "st_no_memory": "none",
     "st_global_memory": "global",
     "st_pair_memory": "pair",
@@ -94,7 +95,7 @@ class DirectedPairQuery(nn.Module):
 class MemoryEC(nn.Module):
     def __init__(
         self,
-        model_type: str = "st_pair_memory",
+        model_type: str = "MemoryEC",
         hidden_dim: int = 32,
         memory_slots: int = 8,
         memory_temperature: float = 1.0,
@@ -105,7 +106,7 @@ class MemoryEC(nn.Module):
         interaction_lags: tuple[int, ...] | list[int] = (1, 2, 3),
     ) -> None:
         super().__init__()
-        self.model_type = model_type
+        self.model_type = "MemoryEC" if model_type == "st_pair_memory" else model_type
         self.memory_mode = MEMORY_MODES[model_type]
         self.hidden_dim = hidden_dim
         self.memory_slots = memory_slots

@@ -1,4 +1,4 @@
-"""Single entry point for Pair Memory training, ablation and evaluation."""
+"""Train Pair Memory and evaluate held-out networks with nine-fold cross-validation."""
 
 from __future__ import annotations
 
@@ -17,11 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from MemoryEC.data.simulation.loader import PROCESSED_DIR, base_network, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device, train
-from MemoryEC.utils import MODEL_TYPES, adaptive_threshold, configure_determinism, directed_metrics, print_run_parameters, save_json, zero_diagonal
+from MemoryEC.utils import adaptive_threshold, configure_determinism, directed_metrics, print_run_parameters, save_json, zero_diagonal
 
 
 ROOT = Path(__file__).resolve().parent
 OUTPUTS = ROOT / "outputs" / "simulation"
+MODEL_NAME = "MemoryEC"
 
 METRICS = (
     "precision", "recall", "directed_f1", "accuracy", "shd", "auprc", "auroc",
@@ -39,10 +40,6 @@ TRAIN_KEYS = (
     "batch_size", "epochs", "patience", "min_delta", "lambda_memory",
     "max_lag", "interaction_dim", "interaction_lags",
 )
-LABELS = {
-    "st_no_memory": "No Memory", "st_global_memory": "Global Memory",
-    "st_pair_memory": "Pair Memory",
-}
 
 
 def write_csv(rows: list[dict], path: Path) -> None:
@@ -58,27 +55,12 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def experiment_name(mode: str, args: argparse.Namespace) -> str:
-    name = f"cv_{mode}_{args.model_type}_hybrid_r{len(args.seeds)}_relation_heads"
+def experiment_name(args: argparse.Namespace) -> str:
+    name = f"cv_train_{MODEL_NAME}_hybrid_r{len(args.seeds)}_relation_heads"
     name += f"_lag{args.max_lag}"
     lags = "-".join(map(str, args.interaction_lags))
     name += f"_i{args.interaction_dim}_lags{lags}"
     return name
-
-
-def find_experiment_directory(mode: str, args: argparse.Namespace) -> Path:
-    directory = OUTPUTS / experiment_name(mode, args)
-    if directory.is_dir():
-        return directory
-    legacy = sorted(
-        OUTPUTS.glob(f"{directory.name}_*"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if legacy:
-        print(f"Using legacy experiment directory: {legacy[0]}", flush=True)
-        return legacy[0]
-    raise FileNotFoundError(f"No trained experiment found: {directory}")
 
 
 def family_scenes() -> dict[int, list[str]]:
@@ -146,9 +128,9 @@ def load_model(path: Path, device: str) -> tuple[MemoryEC, dict]:
 def train_and_select(args: argparse.Namespace, split: dict, directory: Path) -> dict:
     options = vars(args).copy()
     options.pop("ratio", None)
-    options.update(output_dir=directory, split_scenes=split)
+    options.update(output_dir=directory, split_scenes=split, model_type=MODEL_NAME)
     train(argparse.Namespace(**options))
-    checkpoint_path = directory / f"{args.model_type}_best.pt"
+    checkpoint_path = directory / f"{MODEL_NAME}_best.pt"
     _, checkpoint = load_model(checkpoint_path, args.device)
     return {
         "checkpoint": str(checkpoint_path),
@@ -174,7 +156,7 @@ def evaluate_selection(args: argparse.Namespace, split: dict, directory: Path,
     for metrics in evaluate_method(test_data, args.ratio):
         rows.append({
             "repeat": args.repeat, "seed": args.seed, "fold": args.fold,
-            "model": args.model_type, "variant": args.model_type,
+            "model": MODEL_NAME, "variant": MODEL_NAME,
             "threshold_method": "ratio",
             "ratio": args.ratio,
             "checkpoint_epoch": selection["checkpoint_epoch"],
@@ -187,9 +169,9 @@ def evaluate_selection(args: argparse.Namespace, split: dict, directory: Path,
 
 def protocol(args: argparse.Namespace, families: dict) -> dict:
     return {
-        "protocol": "unified_cv_v1", "mode": args.mode,
+        "protocol": "unified_cv_v1", "mode": "train",
         "runtime": "strict_deterministic_math_sdp_v1",
-        "models": list(MODEL_TYPES) if args.mode == "ablation" else [args.model_type],
+        "models": [MODEL_NAME],
         "seeds": args.seeds,
         "training": {
             **{key: getattr(args, key) for key in TRAIN_KEYS},
@@ -202,39 +184,26 @@ def protocol(args: argparse.Namespace, families: dict) -> dict:
     }
 
 
-def print_summary(family_rows: list[dict], ratio: float = 0.5) -> None:
-    variants = list(dict.fromkeys(row["variant"] for row in family_rows))
+def print_summary(family_rows: list[dict]) -> None:
     networks = sorted({row["network"] for row in family_rows})
     repeats = sorted({row["repeat"] for row in family_rows})
-    width = max(22, *(len(LABELS.get(variant, variant)) + 2 for variant in variants))
     print(f"Completed test families: {networks}; repetitions: {len(repeats)}")
-    methods = list(dict.fromkeys(row["method"] for row in family_rows))
-    for method in methods:
-        for metric, title in CONSOLE_METRICS.items():
-            print(f"\n{title}")
-            print(f"{'Network':<16}" + "".join(f"{LABELS.get(variant, variant):>{width}}" for variant in variants))
-            stats = {}
-            for variant in variants:
-                group = [row for row in family_rows if row["variant"] == variant and row["method"] == method]
-                per_family = [[row[metric] for row in group if row["network"] == network] for network in networks]
-                stats[variant] = per_family
-            for index, network in enumerate(networks):
-                cells = []
-                for variant in variants:
-                    values = stats[variant][index]
-                    cell = f"{np.mean(values):.2f}"
-                    if len(repeats) > 1:
-                        cell += f" +/- {np.std(values):.2f}"
-                    cells.append(cell)
-                print(f"{'Network' + str(network):<16}" + "".join(f"{cell:>{width}}" for cell in cells))
+    for metric, title in CONSOLE_METRICS.items():
+        print(f"\n{title}")
+        print(f"{'Network':<16}{MODEL_NAME:>22}")
+        for network in networks:
+            values = [row[metric] for row in family_rows if row["network"] == network]
+            cell = f"{np.mean(values):.2f}"
+            if len(repeats) > 1:
+                cell += f" +/- {np.std(values):.2f}"
+            print(f"{'Network' + str(network):<16}{cell:>22}")
 
 def summarize(directory: Path, config: dict, ratio: float) -> None:
     rows = []
     repeat_count = len(config["seeds"])
     expected = {
-        (repeat + 1, fold, model)
+        (repeat + 1, fold, MODEL_NAME)
         for repeat in range(repeat_count) for fold in range(1, 10)
-        for model in config["models"]
     }
     present = {}
     for repeat, fold, model in sorted(expected):
@@ -242,42 +211,38 @@ def summarize(directory: Path, config: dict, ratio: float) -> None:
         if path.is_file():
             present[(repeat, fold, model)] = read_json(path)
     complete_folds = [fold for fold in range(1, 10) if all(
-        (repeat + 1, fold, model) in present
+        (repeat + 1, fold, MODEL_NAME) in present
         and any(
             row["method"] == "ratio"
-            for row in present[(repeat + 1, fold, model)]
+            for row in present[(repeat + 1, fold, MODEL_NAME)]
         )
-        for repeat in range(repeat_count) for model in config["models"]
+        for repeat in range(repeat_count)
     )]
     for key, records in sorted(present.items()):
         if key[1] in complete_folds:
             rows.extend(row for row in records if row["method"] == "ratio")
     if not rows:
-        print("No fully completed fold (all selected models and repeats) to summarize.")
+        print("No fully completed fold (all repeats) to summarize.")
         return
-    keys = list(dict.fromkeys((row["repeat"], row["network"], row["variant"], row["method"]) for row in rows))
+    keys = list(dict.fromkeys((row["repeat"], row["network"]) for row in rows))
     family_rows = []
-    for repeat, network, variant, method in keys:
-        group = [row for row in rows if (row["repeat"], row["network"], row["variant"], row["method"]) == (repeat, network, variant, method)]
+    for repeat, network in keys:
+        group = [row for row in rows if (row["repeat"], row["network"]) == (repeat, network)]
         family_rows.append({
             "repeat": repeat, "seed": group[0]["seed"], "network": network,
-            "variant": variant, "method": method,
+            "variant": MODEL_NAME, "method": "ratio",
             **{metric: float(np.mean([row[metric] for row in group])) for metric in METRICS},
         })
     write_csv(rows, directory / "scene_results.csv")
     write_csv(family_rows, directory / "family_results.csv")
-    variants = list(dict.fromkeys(row["variant"] for row in family_rows))
     network_rows = []
-    for variant in variants:
-        for method in dict.fromkeys(row["method"] for row in family_rows):
-            group = [row for row in family_rows if row["variant"] == variant and row["method"] == method]
-            for network in complete_folds:
-                entries = [row for row in group if row["network"] == network]
-                network_rows.append({
-                    "network": network, "variant": variant, "method": method,
-                    **{f"{metric}_mean": float(np.mean([row[metric] for row in entries])) for metric in METRICS},
-                    **{f"{metric}_repeat_std": float(np.std([row[metric] for row in entries])) for metric in METRICS},
-                })
+    for network in complete_folds:
+        entries = [row for row in family_rows if row["network"] == network]
+        network_rows.append({
+            "network": network, "variant": MODEL_NAME, "method": "ratio",
+            **{f"{metric}_mean": float(np.mean([row[metric] for row in entries])) for metric in METRICS},
+            **{f"{metric}_repeat_std": float(np.std([row[metric] for row in entries])) for metric in METRICS},
+        })
     write_csv(network_rows, directory / "network_results.csv")
     wide_rows = []
     for network in complete_folds:
@@ -294,48 +259,7 @@ def summarize(directory: Path, config: dict, ratio: float) -> None:
                "seeds": config["seeds"], "threshold_method": "ratio",
                "ratio": ratio, "primary": "ratio"},
               directory / "summary.json")
-    print_summary(family_rows, ratio)
-    print(f"\nSaved summaries: {directory}")
-
-
-def reevaluate(directory: Path, config: dict, args: argparse.Namespace,
-               device: str) -> None:
-    folds = [args.fold] if args.fold else list(range(1, 10))
-    completed = 0
-    for repeat, seed in enumerate(config["seeds"], 1):
-        for fold in folds:
-            split = config["splits"][str(fold)]
-            fold_dir = directory / f"repeat_{repeat:02d}" / f"fold_{fold:02d}"
-            for model_type in config["models"]:
-                model_dir = fold_dir / model_type
-                checkpoint_path = model_dir / f"{model_type}_best.pt"
-                if not checkpoint_path.is_file():
-                    continue
-                _, checkpoint = load_model(checkpoint_path, device)
-                selection = {
-                    "checkpoint": str(checkpoint_path),
-                    "checkpoint_epoch": checkpoint["epoch"],
-                    "checkpoint_selection": "val_loss",
-                }
-                evaluation_args = argparse.Namespace(
-                    batch_size=config["training"]["batch_size"],
-                    device=device,
-                    fold=fold,
-                    ratio=args.ratio,
-                    model_type=model_type,
-                    repeat=repeat,
-                    seed=seed,
-                )
-                evaluate_selection(
-                    evaluation_args,
-                    split,
-                    model_dir,
-                    selection,
-                )
-                completed += 1
-    if completed == 0:
-        raise FileNotFoundError(f"No completed checkpoints found under {directory}")
-    summarize(directory, config, args.ratio)
+    print_summary(family_rows)
 
 
 def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> None:
@@ -358,9 +282,8 @@ def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("train", "ablation", "evaluate_train", "evaluate_ablation"), default="train")
-    parser.add_argument("--model-type", choices=("st_no_memory", "st_global_memory", "st_pair_memory"), default="st_pair_memory")
     parser.add_argument("--fold", type=int, choices=range(1, 10))
+    parser.add_argument("--device", default="auto")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44]) # , 43, 44
 
     parser.add_argument("--hidden-dim", type=int, default=32)
@@ -384,41 +307,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(args: argparse.Namespace | None = None) -> None:
     args = args or parse_args()
     args.device = "cuda"
-    evaluation_only = args.mode.startswith("evaluate_")
-    source_mode = args.mode.removeprefix("evaluate_") if evaluation_only else args.mode
-    name = experiment_name(source_mode, args)
-    directory = find_experiment_directory(source_mode, args) if evaluation_only else OUTPUTS / name
-    config_path = directory / "config.json"
+    directory = OUTPUTS / experiment_name(args)
     configure_determinism()
     device_object = resolve_device("cuda")
     device = str(device_object)
     print_run_parameters(args)
     gpu_index = torch.cuda.current_device()
     gpu_name = torch.cuda.get_device_name(gpu_index)
-    gpu_properties = torch.cuda.get_device_properties(gpu_index)
     print(
         f"GPU: cuda:{gpu_index} | {gpu_name} | ",
         flush=True,
     )
-    if evaluation_only:
-        print(
-            f"Evaluation only: source={directory}, ratio={args.ratio:.2f}",
-            flush=True,
-        )
-        reevaluate(directory, read_json(config_path), args, device)
-        return
     families = family_scenes()
     config = protocol(args, families)
     folds = [args.fold] if args.fold else list(range(1, 10))
-    print(f"Mode={args.mode}, models={config['models']}, repeats={len(args.seeds)}, seeds={config['seeds']}")
+    print(f"Model={MODEL_NAME}, repeats={len(args.seeds)}, seeds={config['seeds']}")
     print(f"Output={directory}")
-    print("Checkpoint: minimum validation BCE; threshold: per-scene ratio.")
     for fold in folds:
         print(f"Fold {fold}: " + "; ".join(
             f"{part}={sorted({base_network(scene) for scene in scenes})}"
             for part, scenes in config["splits"][str(fold)].items()
         ))
-    print("Training from scratch; overwriting selected folds (no backup).", flush=True)
     prepare_training_output(directory, config, folds)
     for repeat, seed in enumerate(config["seeds"], 1):
         for fold in folds:
@@ -427,11 +336,10 @@ def main(args: argparse.Namespace | None = None) -> None:
             save_json({"repeat": repeat, "seed": seed, "scenes": split,
                        "families": {part: sorted({base_network(scene) for scene in scenes})
                                     for part, scenes in split.items()}}, fold_dir / "split.json")
-            for model_type in config["models"]:
-                options = vars(args).copy()
-                options.update(repeat=repeat, seed=seed, fold=fold, model_type=model_type, device=device)
-                print(f"\nRepeat {repeat}/{len(args.seeds)}, fold={fold}, model={model_type}, seed={seed}", flush=True)
-                run_model(argparse.Namespace(**options), split, fold_dir / model_type)
+            options = vars(args).copy()
+            options.update(repeat=repeat, seed=seed, fold=fold, device=device)
+            print(f"\nRepeat {repeat}/{len(args.seeds)}, fold={fold}, seed={seed}", flush=True)
+            run_model(argparse.Namespace(**options), split, fold_dir / MODEL_NAME)
     summarize(directory, config, args.ratio)
 
 
