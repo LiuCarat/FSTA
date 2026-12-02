@@ -407,8 +407,9 @@ def main(args: argparse.Namespace | None = None) -> None:
         if not config_path.is_file():
             raise FileNotFoundError(f"No trained MTLnet transfer experiment found: {directory}")
         saved_config = json.loads(config_path.read_text(encoding="utf-8"))
-        if "fsta_ratio" in saved_config:
-            saved_config["ratio"] = saved_config.pop("fsta_ratio")
+        for key in list(saved_config):
+            if key.endswith("_ratio"):
+                saved_config["ratio"] = saved_config.pop(key)
         if saved_config != expected_config:
             raise ValueError(f"Existing experiment configuration differs: {config_path}")
 

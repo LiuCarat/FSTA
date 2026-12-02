@@ -295,7 +295,6 @@ def train(arguments: argparse.Namespace) -> None:
         else:
             stale_epochs += 1
             if stale_epochs >= arguments.patience:
-                print(f"early_stop epoch={epoch}", flush=True)
                 break
 
     curve_saved = save_loss_curve(history, curve_path)

@@ -97,7 +97,7 @@ def zero_diagonal(array: np.ndarray) -> np.ndarray:
 
 
 def adaptive_threshold(probability: np.ndarray, ratio: float = 0.5) -> float:
-    """FSTA-style scene threshold from off-diagonal sigmoid probabilities."""
+    """Ratio-based scene threshold from off-diagonal sigmoid probabilities."""
     values = probability[~np.eye(probability.shape[0], dtype=bool)]
     return float(values.min() + ratio * (values.max() - values.min()))
 

@@ -158,8 +158,6 @@ def train_and_select(args: argparse.Namespace, split: dict, directory: Path) -> 
 
 def run_model(args: argparse.Namespace, split: dict, directory: Path) -> list[dict]:
     selection = train_and_select(args, split, directory)
-    print(f"  best_epoch={selection['checkpoint_epoch']}, "
-          f"ratio={args.ratio:.2f}", flush=True)
     save_json({
         **selection,
         "selection_criterion": "minimum validation BCE",
@@ -200,7 +198,7 @@ def protocol(args: argparse.Namespace, families: dict) -> dict:
         },
         "splits": {str(fold): fold_split(fold, families) for fold in range(1, 10)},
         "checkpoint_selection": "minimum validation BCE; early stopping on the same metric",
-        "threshold_selection": "FSTA per-scene ratio",
+        "threshold_selection": "per-scene ratio",
     }
 
 
@@ -212,7 +210,6 @@ def print_summary(family_rows: list[dict], ratio: float = 0.5) -> None:
     print(f"Completed test families: {networks}; repetitions: {len(repeats)}")
     methods = list(dict.fromkeys(row["method"] for row in family_rows))
     for method in methods:
-        print(f"\n--- FSTA per-scene threshold, ratio={ratio:.2f} ---")
         for metric, title in CONSOLE_METRICS.items():
             print(f"\n{title}")
             print(f"{'Network':<16}" + "".join(f"{LABELS.get(variant, variant):>{width}}" for variant in variants))
@@ -343,7 +340,10 @@ def reevaluate(directory: Path, config: dict, args: argparse.Namespace,
 
 def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> None:
     config_path = directory / "config.json"
-    if directory.exists() and (not config_path.is_file() or read_json(config_path) != config):
+    saved_config = read_json(config_path) if config_path.is_file() else None
+    if saved_config is not None and saved_config.get("threshold_selection", "").endswith("per-scene ratio"):
+        saved_config["threshold_selection"] = "per-scene ratio"
+    if directory.exists() and saved_config != config:
         shutil.rmtree(directory)
     for repeat in range(1, len(config["seeds"]) + 1):
         for fold in folds:
@@ -397,13 +397,12 @@ def main(args: argparse.Namespace | None = None) -> None:
     gpu_name = torch.cuda.get_device_name(gpu_index)
     gpu_properties = torch.cuda.get_device_properties(gpu_index)
     print(
-        f"GPU: cuda:{gpu_index} | {gpu_name} | "
-        f"VRAM={gpu_properties.total_memory / (1024 ** 3):.2f} GB",
+        f"GPU: cuda:{gpu_index} | {gpu_name} | ",
         flush=True,
     )
     if evaluation_only:
         print(
-            f"Evaluation only: source={directory}, FSTA ratio={args.ratio:.2f}",
+            f"Evaluation only: source={directory}, ratio={args.ratio:.2f}",
             flush=True,
         )
         reevaluate(directory, read_json(config_path), args, device)
@@ -413,8 +412,7 @@ def main(args: argparse.Namespace | None = None) -> None:
     folds = [args.fold] if args.fold else list(range(1, 10))
     print(f"Mode={args.mode}, models={config['models']}, repeats={len(args.seeds)}, seeds={config['seeds']}")
     print(f"Output={directory}")
-    print(f"FSTA ratio={args.ratio:.2f}", flush=True)
-    print("Checkpoint: minimum validation BCE; default threshold: FSTA per-scene ratio.")
+    print("Checkpoint: minimum validation BCE; threshold: per-scene ratio.")
     for fold in folds:
         print(f"Fold {fold}: " + "; ".join(
             f"{part}={sorted({base_network(scene) for scene in scenes})}"
