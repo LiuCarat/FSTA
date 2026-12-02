@@ -189,14 +189,11 @@ def train(arguments: argparse.Namespace) -> None:
         model_type=arguments.model_type,
         hidden_dim=arguments.hidden_dim,
         memory_slots=arguments.memory_slots,
-        memory_temperature=arguments.memory_temperature,
         attention_heads=arguments.attention_heads,
         dropout=arguments.dropout,
-        query_mode=getattr(arguments, "query_mode", "legacy"),
         max_lag=getattr(arguments, "max_lag", 3),
         interaction_dim=getattr(arguments, "interaction_dim", 16),
         interaction_lags=getattr(arguments, "interaction_lags", (1, 2, 3)),
-        decoder_mode=getattr(arguments, "decoder_mode", "legacy"),
     ).to(device)
     lambda_memory = getattr(arguments, "lambda_memory", 0.1)
     use_edge_loss = getattr(arguments, "use_edge_loss", True)
@@ -209,7 +206,7 @@ def train(arguments: argparse.Namespace) -> None:
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=arguments.learning_rate,
-        weight_decay=arguments.weight_decay,
+        weight_decay=1e-3,
     )
 
     checkpoint_path = output_dir / f"{arguments.model_type}_best.pt"
@@ -265,36 +262,13 @@ def train(arguments: argparse.Namespace) -> None:
                 )
             print(message, flush=True)
 
-        if val_metrics["auprc"] > best_auprc + arguments.min_delta:
-            best_auprc = val_metrics["auprc"]
-            best_auprc_epoch = epoch
-            torch.save(
-                {
-                    "model_state": model.state_dict(),
-                    "model_config": model.config(),
-                    "epoch": epoch,
-                    "selection_metric": "val_auprc",
-                    "val_loss": val_loss,
-                    "val_metrics": val_metrics,
-                    "parameter_count": parameter_count,
-                    "seed": arguments.seed,
-                    "training_arguments": vars(arguments),
-                    "memory_analysis": model.memory.assignment_statistics()
-                    if model.memory is not None else None,
-                    "training_metrics": train_metrics,
-                },
-                auprc_checkpoint_path,
-            )
-
-        if val_loss < best_loss - arguments.min_delta:
-            best_loss = val_loss
-            best_loss_epoch = epoch
-            stale_epochs = 0
+        improved_auprc = val_metrics["auprc"] > best_auprc + arguments.min_delta
+        improved_loss = val_loss < best_loss - arguments.min_delta
+        if improved_auprc or improved_loss:
             checkpoint = {
                 "model_state": model.state_dict(),
                 "model_config": model.config(),
                 "epoch": epoch,
-                "selection_metric": "val_loss",
                 "val_loss": val_loss,
                 "val_metrics": val_metrics,
                 "parameter_count": parameter_count,
@@ -304,7 +278,20 @@ def train(arguments: argparse.Namespace) -> None:
                 if model.memory is not None else None,
                 "training_metrics": train_metrics,
             }
-            torch.save(checkpoint, checkpoint_path)
+
+        if improved_auprc:
+            best_auprc = val_metrics["auprc"]
+            best_auprc_epoch = epoch
+            torch.save(
+                {**checkpoint, "selection_metric": "val_auprc"},
+                auprc_checkpoint_path,
+            )
+
+        if improved_loss:
+            best_loss = val_loss
+            best_loss_epoch = epoch
+            stale_epochs = 0
+            torch.save({**checkpoint, "selection_metric": "val_loss"}, checkpoint_path)
         else:
             stale_epochs += 1
             if stale_epochs >= arguments.patience:

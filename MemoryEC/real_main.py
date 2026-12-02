@@ -19,16 +19,16 @@ from MemoryEC.data.real.loader import load_mtlnet
 from MemoryEC.data.simulation.loader import SPLITS_PATH, load_splits, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device, run_epoch
-from MemoryEC.utils import adaptive_threshold, configure_determinism, save_json, set_seed, zero_diagonal
+from MemoryEC.utils import adaptive_threshold, configure_determinism, print_run_parameters, save_json, set_seed, zero_diagonal
 
 
 ROOT = Path(__file__).resolve().parent
 OUTPUTS = ROOT / "outputs" / "real"
 MODEL_TYPE = "st_pair_memory"
 TRAIN_KEYS = (
-    "hidden_dim", "memory_slots", "memory_temperature", "attention_heads",
-    "dropout", "learning_rate", "weight_decay", "batch_size", "epochs", "lambda_memory",
-    "query_mode", "max_lag", "interaction_dim", "interaction_lags", "decoder_mode",
+    "hidden_dim", "memory_slots", "attention_heads",
+    "dropout", "learning_rate", "batch_size", "epochs", "lambda_memory",
+    "max_lag", "interaction_dim", "interaction_lags",
     "checkpoint_selection", "patience", "min_delta",
     "use_temporal_smoothing", "smoothing_prob", "smoothing_min", "smoothing_max",
 )
@@ -44,16 +44,11 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 
 def experiment_name(args: argparse.Namespace) -> str:
-    name = f"all_simulations_to_mtlnet_{MODEL_TYPE}_{args.query_mode}_r{len(args.seeds)}"
-    name += f"_{args.decoder_mode}"
+    name = f"all_simulations_to_mtlnet_{MODEL_TYPE}_hybrid_r{len(args.seeds)}_relation_heads"
     name += f"_{args.checkpoint_selection}"
-    if args.query_mode in ("legacy", "lag", "hybrid"):
-        name += f"_lag{args.max_lag}"
-    if args.query_mode in ("interaction", "hybrid"):
-        lags = "-".join(map(str, args.interaction_lags))
-        name += f"_i{args.interaction_dim}_lags{lags}"
-    if args.memory_temperature != 1.0:
-        name += f"_tau{args.memory_temperature:g}"
+    name += f"_lag{args.max_lag}"
+    lags = "-".join(map(str, args.interaction_lags))
+    name += f"_i{args.interaction_dim}_lags{lags}"
     if args.use_temporal_smoothing:
         name += "_smooth"
     return name
@@ -65,7 +60,7 @@ def selected_hemispheres(value: str) -> tuple[str, ...]:
 
 def load_checkpoint(path: Path, device: str) -> MemoryEC:
     checkpoint = torch.load(path, map_location=device, weights_only=False)
-    model = MemoryEC(**checkpoint["model_config"]).to(device)
+    model = MemoryEC.from_config(checkpoint["model_config"]).to(device)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     return model
 
@@ -87,6 +82,7 @@ def train_full_simulation(
     scenes: list[str],
 ) -> None:
     set_seed(seed)
+    device = torch.device(args.device)
     loader = make_dataloader(
         "train",
         batch_size=args.batch_size,
@@ -99,24 +95,21 @@ def train_full_simulation(
         model_type=MODEL_TYPE,
         hidden_dim=args.hidden_dim,
         memory_slots=args.memory_slots,
-        memory_temperature=args.memory_temperature,
         attention_heads=args.attention_heads,
         dropout=args.dropout,
-        query_mode=args.query_mode,
         max_lag=args.max_lag,
         interaction_dim=args.interaction_dim,
         interaction_lags=args.interaction_lags,
-        decoder_mode=args.decoder_mode,
-    ).to(args.device)
+    ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.learning_rate,
-        weight_decay=args.weight_decay,
+        weight_decay=1e-3,
     )
     temporal_smoothing = build_temporal_smoothing(
         args,
         seed,
-        torch.device(args.device),
+        device,
     )
     selected_path = checkpoint_path(repeat_dir, args.checkpoint_selection)
     best_loss = float("inf")
@@ -128,7 +121,7 @@ def train_full_simulation(
         train_loss, train_metrics = run_epoch(
             model,
             loader,
-            torch.device(args.device),
+            device,
             optimizer,
             args.lambda_memory,
             True,
@@ -140,22 +133,15 @@ def train_full_simulation(
                 f"loss_edge={train_metrics['loss_edge']:.4f}",
                 flush=True,
             )
-        checkpoint = {
-            "model_state": model.state_dict(),
-            "model_config": model.config(),
-            "epoch": epoch,
-            "selection": args.checkpoint_selection,
-            "selection_metric": "training_total_loss",
-            "training_loss": train_loss,
-            "training_metrics": train_metrics,
-        }
+        save_checkpoint = epoch == args.epochs
         if args.checkpoint_selection == "best":
             if train_loss < best_loss - args.min_delta:
                 best_loss = train_loss
                 best_epoch = epoch
                 stale_epochs = 0
-                torch.save(checkpoint, selected_path)
+                save_checkpoint = True
             else:
+                save_checkpoint = False
                 stale_epochs += 1
                 if stale_epochs >= args.patience:
                     print(
@@ -164,8 +150,16 @@ def train_full_simulation(
                         flush=True,
                     )
                     break
-        elif epoch == args.epochs:
-            torch.save(checkpoint, selected_path)
+        if save_checkpoint:
+            torch.save({
+                "model_state": model.state_dict(),
+                "model_config": model.config(),
+                "epoch": epoch,
+                "selection": args.checkpoint_selection,
+                "selection_metric": "training_total_loss",
+                "training_loss": train_loss,
+                "training_metrics": train_metrics,
+            }, selected_path)
 
 
 def infer_mtlnet_subjects(
@@ -293,7 +287,7 @@ def infer_repeat(
         subject_probability, group_probability, reference, roi_names, _ = infer_mtlnet_subjects(
             model, side, args
         )
-        threshold = adaptive_threshold(group_probability, args.fsta_ratio)
+        threshold = adaptive_threshold(group_probability, args.ratio)
         group_binary = (group_probability >= threshold).astype(np.uint8)
         np.fill_diagonal(group_binary, 0)
         edge_rows = reference_edge_rows(group_binary, reference, group_probability, roi_names)
@@ -344,9 +338,13 @@ def config(args: argparse.Namespace) -> dict:
     scenes = all_simulation_scenes()
     return {
         "seeds": args.seeds,
-        "training": {key: getattr(args, key) for key in TRAIN_KEYS},
+        "training": {
+            **{key: getattr(args, key) for key in TRAIN_KEYS},
+            "weight_decay": 1e-3, "memory_temperature": 1.0,
+            "query_mode": "hybrid", "decoder_mode": "relation_heads",
+        },
         "simulation_scenes": scenes,
-        "fsta_ratio": args.fsta_ratio,
+        "ratio": args.ratio,
     }
 
 
@@ -359,21 +357,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument("--hidden-dim", type=int, default=64) #64
     parser.add_argument("--memory-slots", type=int, default=128) #128
-    parser.add_argument("--memory-temperature", type=float, default=1.0)
     parser.add_argument("--attention-heads", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--learning-rate", type=float, default=0.001)
-    parser.add_argument("--weight-decay", type=float, default=1e-3)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=500) #300
     parser.add_argument("--checkpoint-selection", choices=("final", "best"), default="best")
     parser.add_argument("--patience", type=int, default=20)
     parser.add_argument("--min-delta", type=float, default=1e-5)
     parser.add_argument("--lambda-memory", type=float, default=0.3) #0.3
-    parser.add_argument("--fsta-ratio", type=float, default=0.3)
+    parser.add_argument("--ratio", type=float, default=0.3)
 
-    parser.add_argument("--query-mode", choices=("legacy", "lag", "interaction", "hybrid"), default="hybrid")
-    parser.add_argument("--decoder-mode", choices=("legacy", "relation_heads"), default="relation_heads")
     parser.add_argument("--max-lag", type=int, default=5)
     parser.add_argument("--interaction-dim", type=int, default=16) #16
     parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
@@ -382,14 +376,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--smoothing-prob", type=float, default=0.4) #0.4
     parser.add_argument("--smoothing-min", type=float, default=0.15) #0.15
     parser.add_argument("--smoothing-max", type=float, default=0.35) #0.35
-    args = parser.parse_args(argv)
-    return args
+    return parser.parse_args(argv)
 
 
 def main(args: argparse.Namespace | None = None) -> None:
     args = args or parse_args()
     configure_determinism()
     args.device = str(resolve_device(args.device))
+    print_run_parameters(args)
     directory = OUTPUTS / experiment_name(args)
     config_path = directory / "config.json"
     expected_config = config(args)
@@ -412,7 +406,10 @@ def main(args: argparse.Namespace | None = None) -> None:
     else:
         if not config_path.is_file():
             raise FileNotFoundError(f"No trained MTLnet transfer experiment found: {directory}")
-        if json.loads(config_path.read_text(encoding="utf-8")) != expected_config:
+        saved_config = json.loads(config_path.read_text(encoding="utf-8"))
+        if "fsta_ratio" in saved_config:
+            saved_config["ratio"] = saved_config.pop("fsta_ratio")
+        if saved_config != expected_config:
             raise ValueError(f"Existing experiment configuration differs: {config_path}")
 
     if args.mode in {"infer", "all"}:

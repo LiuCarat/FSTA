@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from MemoryEC.data.simulation.loader import PROCESSED_DIR, base_network, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device, train
-from MemoryEC.utils import MODEL_TYPES, adaptive_threshold, configure_determinism, directed_metrics, save_json, zero_diagonal
+from MemoryEC.utils import MODEL_TYPES, adaptive_threshold, configure_determinism, directed_metrics, print_run_parameters, save_json, zero_diagonal
 
 
 ROOT = Path(__file__).resolve().parent
@@ -35,10 +35,9 @@ CONSOLE_METRICS = {
     "shd": "SHD (lower is better)",
 }
 TRAIN_KEYS = (
-    "hidden_dim", "memory_slots", "memory_temperature", "attention_heads", "dropout", "learning_rate",
-    "weight_decay", "batch_size", "epochs", "patience", "min_delta", "lambda_memory",
-    "query_mode", "max_lag", "interaction_dim", "interaction_lags",
-    "decoder_mode",
+    "hidden_dim", "memory_slots", "attention_heads", "dropout", "learning_rate",
+    "batch_size", "epochs", "patience", "min_delta", "lambda_memory",
+    "max_lag", "interaction_dim", "interaction_lags",
 )
 LABELS = {
     "st_no_memory": "No Memory", "st_global_memory": "Global Memory",
@@ -59,23 +58,11 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def read_validation_selection(path: Path) -> dict:
-    selection = read_json(path)
-    if "candidates" in selection:
-        selection = selection["candidates"][0]
-    return selection
-
-
 def experiment_name(mode: str, args: argparse.Namespace) -> str:
-    name = f"cv_{mode}_{args.model_type}_{args.query_mode}_r{len(args.seeds)}"
-    name += f"_{args.decoder_mode}"
-    if args.query_mode in ("legacy", "lag", "hybrid"):
-        name += f"_lag{args.max_lag}"
-    if args.query_mode in ("interaction", "hybrid"):
-        lags = "-".join(map(str, args.interaction_lags))
-        name += f"_i{args.interaction_dim}_lags{lags}"
-    if args.memory_temperature != 1.0:
-        name += f"_tau{args.memory_temperature:g}"
+    name = f"cv_{mode}_{args.model_type}_hybrid_r{len(args.seeds)}_relation_heads"
+    name += f"_lag{args.max_lag}"
+    lags = "-".join(map(str, args.interaction_lags))
+    name += f"_i{args.interaction_dim}_lags{lags}"
     return name
 
 
@@ -130,31 +117,15 @@ def aggregate_predictions(model: MemoryEC, scenes: list[str], args: argparse.Nam
     }
 
 
-def threshold_from_validation(data: dict) -> tuple[float, float]:
-    grid = np.round(np.arange(0.05, 0.951, 0.01), 2)
-    families = sorted({base_network(scene) for scene in data})
-    scores = []
-    for threshold in grid:
-        family_f1 = [np.mean([
-            directed_metrics(target, probability, float(threshold))["directed_f1"]
-            for scene, (probability, target) in data.items()
-            if base_network(scene) == family
-        ]) for family in families]
-        scores.append(float(np.mean(family_f1)))
-    best = int(np.argmax(scores))
-    return float(grid[best]), scores[best]
-
-
-def evaluate_method(data: dict, method: str, selected: float,
-                    fsta_ratio: float = 0.5) -> list[dict]:
+def evaluate_method(data: dict, ratio: float = 0.5) -> list[dict]:
     rows = []
     for scene, (probability, target) in sorted(data.items()):
-        threshold = selected if method == "validation" else adaptive_threshold(probability, fsta_ratio)
+        threshold = adaptive_threshold(probability, ratio)
         mask = ~np.eye(target.shape[0], dtype=bool)
         labels = target[mask].astype(bool)
         prediction = probability[mask] >= threshold
         rows.append({
-            "scene": scene, "network": base_network(scene), "method": method,
+            "scene": scene, "network": base_network(scene), "method": "ratio",
             "threshold": threshold, **directed_metrics(target, probability, threshold),
             "tp": int((prediction & labels).sum()),
             "fp": int((prediction & ~labels).sum()),
@@ -167,45 +138,31 @@ def evaluate_method(data: dict, method: str, selected: float,
 def load_model(path: Path, device: str) -> tuple[MemoryEC, dict]:
     configure_determinism()
     checkpoint = torch.load(path, map_location=device, weights_only=False)
-    model = MemoryEC(**checkpoint["model_config"]).to(device)
+    model = MemoryEC.from_config(checkpoint["model_config"]).to(device)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     return model, checkpoint
 
 
-def train_and_validate(args: argparse.Namespace, split: dict, directory: Path) -> dict:
+def train_and_select(args: argparse.Namespace, split: dict, directory: Path) -> dict:
     options = vars(args).copy()
-    options.pop("fsta_ratio", None)
-    options.pop("threshold_method", None)
+    options.pop("ratio", None)
     options.update(output_dir=directory, split_scenes=split)
     train(argparse.Namespace(**options))
     checkpoint_path = directory / f"{args.model_type}_best.pt"
-    model, checkpoint = load_model(checkpoint_path, args.device)
-    validation = aggregate_predictions(model, split["val"], args)
-    threshold, score = threshold_from_validation(validation)
+    _, checkpoint = load_model(checkpoint_path, args.device)
     return {
         "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": checkpoint["epoch"], "checkpoint_selection": "val_loss",
-        "threshold": threshold, "validation_family_macro_f1": score,
-        "validation_metrics": evaluate_method(
-            validation, args.threshold_method, threshold, args.fsta_ratio
-        ),
     }
 
 
 def run_model(args: argparse.Namespace, split: dict, directory: Path) -> list[dict]:
-    selection = train_and_validate(args, split, directory)
-    threshold_description = (
-        f"ratio={args.fsta_ratio:.2f}"
-        if args.threshold_method == "ratio"
-        else f"validation_threshold={selection['threshold']:.2f}"
-    )
+    selection = train_and_select(args, split, directory)
     print(f"  best_epoch={selection['checkpoint_epoch']}, "
-          f"threshold_method={args.threshold_method}, {threshold_description}, "
-          f"validation_family_F1={selection['validation_family_macro_f1']:.4f}", flush=True)
+          f"ratio={args.ratio:.2f}", flush=True)
     save_json({
         **selection,
-        "selection_criterion": "validation family-macro F1",
-        "threshold_tie_rule": "lowest threshold in 0.05..0.95 step 0.01",
+        "selection_criterion": "minimum validation BCE",
         "test_used_for_selection": False,
     }, directory / "validation_selection.json")
     return evaluate_selection(args, split, directory, selection)
@@ -216,18 +173,14 @@ def evaluate_selection(args: argparse.Namespace, split: dict, directory: Path,
     rows = []
     model, _ = load_model(Path(selection["checkpoint"]), args.device)
     test_data = aggregate_predictions(model, split["test"], args)
-    for metrics in evaluate_method(
-        test_data, args.threshold_method, selection["threshold"], args.fsta_ratio
-    ):
+    for metrics in evaluate_method(test_data, args.ratio):
         rows.append({
             "repeat": args.repeat, "seed": args.seed, "fold": args.fold,
             "model": args.model_type, "variant": args.model_type,
-            "threshold_method": args.threshold_method,
-            "fsta_ratio": args.fsta_ratio,
+            "threshold_method": "ratio",
+            "ratio": args.ratio,
             "checkpoint_epoch": selection["checkpoint_epoch"],
             "checkpoint_selection": selection["checkpoint_selection"],
-            "validation_threshold": selection["threshold"],
-            "validation_family_macro_f1": selection["validation_family_macro_f1"],
             **metrics,
         })
     save_json(rows, directory / "results.json")
@@ -240,14 +193,18 @@ def protocol(args: argparse.Namespace, families: dict) -> dict:
         "runtime": "strict_deterministic_math_sdp_v1",
         "models": list(MODEL_TYPES) if args.mode == "ablation" else [args.model_type],
         "seeds": args.seeds,
-        "training": {key: getattr(args, key) for key in TRAIN_KEYS},
+        "training": {
+            **{key: getattr(args, key) for key in TRAIN_KEYS},
+            "weight_decay": 1e-3, "memory_temperature": 1.0,
+            "query_mode": "hybrid", "decoder_mode": "relation_heads",
+        },
         "splits": {str(fold): fold_split(fold, families) for fold in range(1, 10)},
         "checkpoint_selection": "minimum validation BCE; early stopping on the same metric",
-        "threshold_selection": "ratio (default) or validation family-macro F1 selected at evaluation",
+        "threshold_selection": "FSTA per-scene ratio",
     }
 
 
-def print_summary(family_rows: list[dict], fsta_ratio: float = 0.5) -> None:
+def print_summary(family_rows: list[dict], ratio: float = 0.5) -> None:
     variants = list(dict.fromkeys(row["variant"] for row in family_rows))
     networks = sorted({row["network"] for row in family_rows})
     repeats = sorted({row["repeat"] for row in family_rows})
@@ -255,11 +212,7 @@ def print_summary(family_rows: list[dict], fsta_ratio: float = 0.5) -> None:
     print(f"Completed test families: {networks}; repetitions: {len(repeats)}")
     methods = list(dict.fromkeys(row["method"] for row in family_rows))
     for method in methods:
-        titles = {
-            "validation": "Validation-selected threshold",
-            "ratio": f"FSTA per-scene threshold, ratio={fsta_ratio:.2f}",
-        }
-        print(f"\n--- {titles[method]} ---")
+        print(f"\n--- FSTA per-scene threshold, ratio={ratio:.2f} ---")
         for metric, title in CONSOLE_METRICS.items():
             print(f"\n{title}")
             print(f"{'Network':<16}" + "".join(f"{LABELS.get(variant, variant):>{width}}" for variant in variants))
@@ -278,7 +231,7 @@ def print_summary(family_rows: list[dict], fsta_ratio: float = 0.5) -> None:
                     cells.append(cell)
                 print(f"{'Network' + str(network):<16}" + "".join(f"{cell:>{width}}" for cell in cells))
 
-def summarize(directory: Path, config: dict, threshold_method: str, fsta_ratio: float) -> None:
+def summarize(directory: Path, config: dict, ratio: float) -> None:
     rows = []
     repeat_count = len(config["seeds"])
     expected = {
@@ -294,14 +247,14 @@ def summarize(directory: Path, config: dict, threshold_method: str, fsta_ratio: 
     complete_folds = [fold for fold in range(1, 10) if all(
         (repeat + 1, fold, model) in present
         and any(
-            row["method"] == threshold_method
+            row["method"] == "ratio"
             for row in present[(repeat + 1, fold, model)]
         )
         for repeat in range(repeat_count) for model in config["models"]
     )]
     for key, records in sorted(present.items()):
         if key[1] in complete_folds:
-            rows.extend(row for row in records if row["method"] == threshold_method)
+            rows.extend(row for row in records if row["method"] == "ratio")
     if not rows:
         print("No fully completed fold (all selected models and repeats) to summarize.")
         return
@@ -341,10 +294,10 @@ def summarize(directory: Path, config: dict, threshold_method: str, fsta_ratio: 
         wide_rows.append(wide)
     write_csv(wide_rows, directory / "network_table.csv")
     save_json({"complete_test_families": complete_folds, "complete_nine_fold": len(complete_folds) == 9,
-               "seeds": config["seeds"], "threshold_method": threshold_method,
-               "fsta_ratio": fsta_ratio, "primary": threshold_method},
+               "seeds": config["seeds"], "threshold_method": "ratio",
+               "ratio": ratio, "primary": "ratio"},
               directory / "summary.json")
-    print_summary(family_rows, fsta_ratio)
+    print_summary(family_rows, ratio)
     print(f"\nSaved summaries: {directory}")
 
 
@@ -358,16 +311,20 @@ def reevaluate(directory: Path, config: dict, args: argparse.Namespace,
             fold_dir = directory / f"repeat_{repeat:02d}" / f"fold_{fold:02d}"
             for model_type in config["models"]:
                 model_dir = fold_dir / model_type
-                selection_path = model_dir / "validation_selection.json"
-                if not selection_path.is_file():
+                checkpoint_path = model_dir / f"{model_type}_best.pt"
+                if not checkpoint_path.is_file():
                     continue
-                selection = read_validation_selection(selection_path)
+                _, checkpoint = load_model(checkpoint_path, device)
+                selection = {
+                    "checkpoint": str(checkpoint_path),
+                    "checkpoint_epoch": checkpoint["epoch"],
+                    "checkpoint_selection": "val_loss",
+                }
                 evaluation_args = argparse.Namespace(
                     batch_size=config["training"]["batch_size"],
                     device=device,
                     fold=fold,
-                    fsta_ratio=args.fsta_ratio,
-                    threshold_method=args.threshold_method,
+                    ratio=args.ratio,
                     model_type=model_type,
                     repeat=repeat,
                     seed=seed,
@@ -381,7 +338,7 @@ def reevaluate(directory: Path, config: dict, args: argparse.Namespace,
                 completed += 1
     if completed == 0:
         raise FileNotFoundError(f"No completed checkpoints found under {directory}")
-    summarize(directory, config, args.threshold_method, args.fsta_ratio)
+    summarize(directory, config, args.ratio)
 
 
 def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> None:
@@ -401,37 +358,27 @@ def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--mode",
-        choices=("train", "ablation", "evaluate_train", "evaluate_ablation"),
-        default="train",
-    )
+    parser.add_argument("--mode", choices=("train", "ablation", "evaluate_train", "evaluate_ablation"), default="train")
     parser.add_argument("--model-type", choices=("st_no_memory", "st_global_memory", "st_pair_memory"), default="st_pair_memory")
     parser.add_argument("--fold", type=int, choices=range(1, 10))
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44]) # , 43, 44
 
     parser.add_argument("--hidden-dim", type=int, default=32)
     parser.add_argument("--memory-slots", type=int, default=16)
-    parser.add_argument("--memory-temperature", type=float, default=1.0)
     parser.add_argument("--attention-heads", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--learning-rate", type=float, default=0.001)
-    parser.add_argument("--weight-decay", type=float, default=1e-3) #优化器权重衰减
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=250)
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--min-delta", type=float, default=1e-5) #早停判断中，验证损失需要降低的最小幅度
     parser.add_argument("--lambda-memory", type=float, default=0.1)
-    parser.add_argument("--fsta-ratio", type=float, default=0.5)
-    parser.add_argument("--threshold-method", choices=("ratio", "validation"), default="ratio")
+    parser.add_argument("--ratio", type=float, default=0.5)
 
-    parser.add_argument("--query-mode", choices=("legacy", "lag", "interaction", "hybrid"), default="hybrid")
-    parser.add_argument("--decoder-mode", choices=("legacy", "relation_heads"), default="relation_heads")
     parser.add_argument("--max-lag", type=int, default=5)
     parser.add_argument("--interaction-dim", type=int, default=16)
     parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
-    args = parser.parse_args(argv)
-    return args
+    return parser.parse_args(argv)
 
 
 def main(args: argparse.Namespace | None = None) -> None:
@@ -445,6 +392,7 @@ def main(args: argparse.Namespace | None = None) -> None:
     configure_determinism()
     device_object = resolve_device("cuda")
     device = str(device_object)
+    print_run_parameters(args)
     gpu_index = torch.cuda.current_device()
     gpu_name = torch.cuda.get_device_name(gpu_index)
     gpu_properties = torch.cuda.get_device_properties(gpu_index)
@@ -455,8 +403,7 @@ def main(args: argparse.Namespace | None = None) -> None:
     )
     if evaluation_only:
         print(
-            f"Evaluation only: source={directory}, threshold={args.threshold_method}, "
-            f"FSTA ratio={args.fsta_ratio:.2f}",
+            f"Evaluation only: source={directory}, FSTA ratio={args.ratio:.2f}",
             flush=True,
         )
         reevaluate(directory, read_json(config_path), args, device)
@@ -466,7 +413,7 @@ def main(args: argparse.Namespace | None = None) -> None:
     folds = [args.fold] if args.fold else list(range(1, 10))
     print(f"Mode={args.mode}, models={config['models']}, repeats={len(args.seeds)}, seeds={config['seeds']}")
     print(f"Output={directory}")
-    print(f"Threshold method={args.threshold_method}; FSTA ratio={args.fsta_ratio:.2f}", flush=True)
+    print(f"FSTA ratio={args.ratio:.2f}", flush=True)
     print("Checkpoint: minimum validation BCE; default threshold: FSTA per-scene ratio.")
     for fold in folds:
         print(f"Fold {fold}: " + "; ".join(
@@ -487,7 +434,7 @@ def main(args: argparse.Namespace | None = None) -> None:
                 options.update(repeat=repeat, seed=seed, fold=fold, model_type=model_type, device=device)
                 print(f"\nRepeat {repeat}/{len(args.seeds)}, fold={fold}, model={model_type}, seed={seed}", flush=True)
                 run_model(argparse.Namespace(**options), split, fold_dir / model_type)
-    summarize(directory, config, args.threshold_method, args.fsta_ratio)
+    summarize(directory, config, args.ratio)
 
 
 if __name__ == "__main__":

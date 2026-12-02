@@ -106,6 +106,18 @@ def count_parameters(model: torch.nn.Module) -> int:
     return sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
 
 
+def print_run_parameters(arguments) -> None:
+    keys = (
+        "ratio", "max_lag", "interaction_dim", "interaction_lags",
+        "use_temporal_smoothing", "smoothing_prob", "smoothing_min", "smoothing_max",
+    )
+    parameters = {
+        **{key: getattr(arguments, key) for key in keys if hasattr(arguments, key)},
+        "query_mode": "hybrid",
+    }
+    print("Parameters: " + json.dumps(parameters, ensure_ascii=False, default=str), flush=True)
+
+
 def save_json(data: dict | list, path: str | Path) -> None:
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
