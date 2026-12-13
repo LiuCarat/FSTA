@@ -56,7 +56,9 @@ def read_json(path: Path):
 
 
 def experiment_name(args: argparse.Namespace) -> str:
-    name = f"cv_train_{MODEL_NAME}_hybrid_r{len(args.seeds)}_relation_heads"
+    query_mode = getattr(args, "query_mode", "hybrid")
+    decoder_mode = getattr(args, "decoder_mode", "relation_heads")
+    name = f"cv_train_{MODEL_NAME}_{query_mode}_r{len(args.seeds)}_{decoder_mode}"
     name += f"_lag{args.max_lag}"
     lags = "-".join(map(str, args.interaction_lags))
     name += f"_i{args.interaction_dim}_lags{lags}"
@@ -176,7 +178,9 @@ def protocol(args: argparse.Namespace, families: dict) -> dict:
         "training": {
             **{key: getattr(args, key) for key in TRAIN_KEYS},
             "weight_decay": 1e-3, "memory_temperature": 1.0,
-            "query_mode": "hybrid", "decoder_mode": "relation_heads",
+            "query_mode": getattr(args, "query_mode", "hybrid"),
+            "decoder_mode": getattr(args, "decoder_mode", "relation_heads"),
+            "memory_variant": getattr(args, "memory_variant", "adaptive"),
         },
         "splits": {str(fold): fold_split(fold, families) for fold in range(1, 10)},
         "checkpoint_selection": "minimum validation BCE; early stopping on the same metric",
@@ -267,6 +271,8 @@ def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> 
     saved_config = read_json(config_path) if config_path.is_file() else None
     if saved_config is not None and saved_config.get("threshold_selection", "").endswith("per-scene ratio"):
         saved_config["threshold_selection"] = "per-scene ratio"
+    if saved_config is not None:
+        saved_config["training"].setdefault("memory_variant", "adaptive")
     if directory.exists() and saved_config != config:
         shutil.rmtree(directory)
     for repeat in range(1, len(config["seeds"]) + 1):
@@ -280,11 +286,13 @@ def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> 
     save_json(config, config_path)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(
+    argv: list[str] | None = None, parser: argparse.ArgumentParser | None = None,
+) -> argparse.Namespace:
+    parser = parser or argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fold", type=int, choices=range(1, 10))
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44]) # , 43, 44
+    parser.add_argument("--seeds", type=int, nargs="+", default=[2024, 42, 1234])
 
     parser.add_argument("--hidden-dim", type=int, default=32)
     parser.add_argument("--memory-slots", type=int, default=16)
@@ -304,10 +312,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(args: argparse.Namespace | None = None) -> None:
+def main(args: argparse.Namespace | None = None, output_directory: Path | None = None) -> None:
     args = args or parse_args()
     args.device = "cuda"
-    directory = OUTPUTS / experiment_name(args)
+    directory = output_directory if output_directory is not None else OUTPUTS / experiment_name(args)
     configure_determinism()
     device_object = resolve_device("cuda")
     device = str(device_object)

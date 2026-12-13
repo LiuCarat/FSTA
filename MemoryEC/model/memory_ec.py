@@ -53,10 +53,15 @@ class DirectedPairQuery(nn.Module):
         hidden_dim: int = 32,
         max_lag: int = 3,
         interaction_dim: int = 16,
+        query_mode: str = "hybrid",
     ) -> None:
         super().__init__()
         self.max_lag = max_lag
-        input_dim = 3 * hidden_dim + 2 * max_lag + 2 * interaction_dim
+        self.use_raw_lag = query_mode in ("hybrid", "lag")
+        self.use_interaction = query_mode in ("hybrid", "interaction")
+        input_dim = 3 * hidden_dim
+        input_dim += 2 * max_lag if self.use_raw_lag else 0
+        input_dim += 2 * interaction_dim if self.use_interaction else 0
         self.projection = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.GELU(),
@@ -76,19 +81,19 @@ class DirectedPairQuery(nn.Module):
         self,
         node_features: torch.Tensor,
         x: torch.Tensor,
-        interaction: torch.Tensor,
+        interaction: torch.Tensor | None,
     ) -> torch.Tensor:
         nodes = node_features.shape[1]
         source = node_features[:, :, None, :].expand(-1, -1, nodes, -1)
         target = node_features[:, None, :, :].expand(-1, nodes, -1, -1)
         global_context = node_features.mean(dim=1)[:, None, None, :].expand_as(source)
-        forward_lag = self.lag_features(x)
-        features = (
-            source, target,
-            forward_lag, forward_lag.transpose(1, 2),
-            interaction, interaction.transpose(1, 2),
-            global_context,
-        )
+        features = [source, target]
+        if self.use_raw_lag:
+            forward_lag = self.lag_features(x)
+            features.extend((forward_lag, forward_lag.transpose(1, 2)))
+        if self.use_interaction:
+            features.extend((interaction, interaction.transpose(1, 2)))
+        features.append(global_context)
         return self.projection(torch.cat(features, dim=-1))
 
 
@@ -104,6 +109,9 @@ class MemoryEC(nn.Module):
         max_lag: int = 3,
         interaction_dim: int = 16,
         interaction_lags: tuple[int, ...] | list[int] = (1, 2, 3),
+        query_mode: str = "hybrid",
+        memory_variant: str = "adaptive",
+        decoder_mode: str = "relation_heads",
     ) -> None:
         super().__init__()
         self.model_type = "MemoryEC" if model_type == "st_pair_memory" else model_type
@@ -116,23 +124,28 @@ class MemoryEC(nn.Module):
         self.max_lag = max_lag
         self.interaction_dim = interaction_dim
         self.interaction_lags = tuple(interaction_lags)
+        self.query_mode = query_mode
+        self.memory_variant = memory_variant
+        self.decoder_mode = decoder_mode
 
         self.tcn = SharedTCN(hidden_dim, dropout)
         self.spatial = SpatialAttention(hidden_dim, attention_heads, dropout)
         self.temporal_interaction = LearnableTemporalInteraction(
             hidden_dim, interaction_dim, self.interaction_lags,
-        )
+        ) if query_mode != "lag" else None
         self.pair_query = DirectedPairQuery(
             hidden_dim,
             max_lag=max_lag,
             interaction_dim=interaction_dim,
+            query_mode=query_mode,
         )
-        if self.memory_mode != "none":
+        if self.memory_mode != "none" and memory_variant != "none":
             self.memory = KeyValueMemory(
                 hidden_dim,
                 memory_slots,
                 memory_temperature,
                 adaptive_relations=self.memory_mode == "pair",
+                relation_mode=memory_variant,
             )
             self.gate = nn.Linear(2 * hidden_dim, hidden_dim)
         else:
@@ -145,15 +158,25 @@ class MemoryEC(nn.Module):
                 nn.GELU(),
                 nn.Dropout(dropout),
             )
-            self.null_head = nn.Linear(hidden_dim, 1)
-            self.directed_head = nn.Linear(hidden_dim, 1)
-            self.reciprocal_head = nn.Linear(hidden_dim, 1)
+            if decoder_mode == "relation_heads":
+                self.null_head = nn.Linear(hidden_dim, 1)
+                self.directed_head = nn.Linear(hidden_dim, 1)
+                self.reciprocal_head = nn.Linear(hidden_dim, 1)
+                self.shared_head = None
+            elif decoder_mode == "shared":
+                self.null_head = None
+                self.directed_head = None
+                self.reciprocal_head = None
+                self.shared_head = nn.Linear(hidden_dim, 1)
+            else:
+                raise ValueError(f"Unsupported decoder mode: {decoder_mode}")
             self.decoder = None
         else:
             self.decoder_backbone = None
             self.null_head = None
             self.directed_head = None
             self.reciprocal_head = None
+            self.shared_head = None
             self.decoder = nn.Sequential(
                 nn.Linear(hidden_dim, hidden_dim),
                 nn.GELU(),
@@ -164,40 +187,44 @@ class MemoryEC(nn.Module):
     @classmethod
     def from_config(cls, config: dict) -> MemoryEC:
         options = config.copy()
-        query_mode = options.pop("query_mode", "hybrid")
-        decoder_mode = options.pop("decoder_mode", "relation_heads")
-        if query_mode != "hybrid" or decoder_mode != "relation_heads":
-            raise ValueError("Only hybrid Query + relation_heads Decoder checkpoints are supported")
         return cls(**options)
 
     def pair_memory_forward(
         self,
         query: torch.Tensor,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
         reverse_query = query.transpose(1, 2)
         symmetric_query = (query + reverse_query) / 2
         candidates = torch.stack(
             (symmetric_query, query, reverse_query, symmetric_query),
             dim=-2,
         )
-        relation_types = torch.tensor((0, 1, 1, 2), device=query.device)
-        retrieved, memory_weights, memory_evidence = self.memory.retrieve_relations(
-            candidates,
-            relation_types,
-        )
-        gate = torch.sigmoid(self.gate(torch.cat((candidates, retrieved), dim=-1)))
-        fused = candidates + gate * retrieved
+        memory_weights = None
+        gate = None
+        memory_evidence = candidates.new_zeros(candidates.shape[:-1])
+        fused = candidates
+        if self.memory is not None:
+            relation_types = torch.tensor((0, 1, 1, 2), device=query.device)
+            retrieved, memory_weights, memory_evidence = self.memory.retrieve_relations(
+                candidates,
+                relation_types,
+            )
+            gate = torch.sigmoid(self.gate(torch.cat((candidates, retrieved), dim=-1)))
+            fused = candidates + gate * retrieved
         decoder_input = torch.cat((fused, memory_evidence.unsqueeze(-1)), dim=-1)
         decoded = self.decoder_backbone(decoder_input)
-        relation_logits = torch.cat(
-            (
-                self.null_head(decoded[..., 0, :]),
-                self.directed_head(decoded[..., 1, :]),
-                self.directed_head(decoded[..., 2, :]),
-                self.reciprocal_head(decoded[..., 3, :]),
-            ),
-            dim=-1,
-        )
+        if self.decoder_mode == "relation_heads":
+            relation_logits = torch.cat(
+                (
+                    self.null_head(decoded[..., 0, :]),
+                    self.directed_head(decoded[..., 1, :]),
+                    self.directed_head(decoded[..., 2, :]),
+                    self.reciprocal_head(decoded[..., 3, :]),
+                ),
+                dim=-1,
+            )
+        else:
+            relation_logits = self.shared_head(decoded).squeeze(-1)
         edge_logits = torch.logsumexp(relation_logits[..., (1, 3)], dim=-1)
         edge_logits = edge_logits - torch.logsumexp(
             relation_logits[..., (0, 2)],
@@ -206,7 +233,7 @@ class MemoryEC(nn.Module):
         return edge_logits, {
             "relation_logits": relation_logits,
             "relation_probs": relation_logits.softmax(dim=-1),
-            "memory_logits": memory_evidence,
+            "memory_logits": memory_evidence if self.memory is not None else None,
             "memory_weights": memory_weights,
             "gate": gate,
         }
@@ -219,11 +246,12 @@ class MemoryEC(nn.Module):
             "memory_temperature": self.memory_temperature,
             "attention_heads": self.attention_heads,
             "dropout": self.dropout_rate,
-            "query_mode": "hybrid",
+            "query_mode": self.query_mode,
+            "memory_variant": self.memory_variant,
             "max_lag": self.max_lag,
             "interaction_dim": self.interaction_dim,
             "interaction_lags": list(self.interaction_lags),
-            "decoder_mode": "relation_heads",
+            "decoder_mode": self.decoder_mode,
         }
 
     def forward(
@@ -238,7 +266,10 @@ class MemoryEC(nn.Module):
         )
         spatial = self.spatial(temporal)
         pooled = spatial.mean(dim=1)
-        interaction = self.temporal_interaction(high_resolution_temporal)
+        interaction = (
+            self.temporal_interaction(high_resolution_temporal)
+            if self.temporal_interaction is not None else None
+        )
         query = self.pair_query(pooled, normalized, interaction)
 
         if self.memory_mode == "pair":

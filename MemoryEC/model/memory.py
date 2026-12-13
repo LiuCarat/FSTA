@@ -16,16 +16,22 @@ class KeyValueMemory(nn.Module):
         slots: int = 8,
         temperature: float = 1.0,
         adaptive_relations: bool = False,
+        relation_mode: str = "adaptive",
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.slots = slots
         self.temperature = temperature
+        self.relation_mode = relation_mode
+        if relation_mode == "fixed":
+            if slots < 3:
+                raise ValueError("Fixed relational memory needs at least three slots")
+            self.register_buffer("slot_relations", torch.arange(slots) % 3)
         self.keys = nn.Parameter(torch.empty(slots, hidden_dim))
         self.values = nn.Parameter(torch.empty(slots, hidden_dim))
         self.relation_assignment = (
             nn.Parameter(torch.randn(slots, 3) * 0.01)
-            if adaptive_relations else None
+            if adaptive_relations and relation_mode == "adaptive" else None
         )
         nn.init.xavier_uniform_(self.keys)
         nn.init.xavier_uniform_(self.values)
@@ -52,8 +58,14 @@ class KeyValueMemory(nn.Module):
         cosine_scores = cosine_scores * (
             math.sqrt(self.hidden_dim) / self.temperature
         )
-        log_pi = F.log_softmax(self.relation_assignment, dim=-1)
-        relation_log_pi = log_pi.transpose(0, 1)[relation_types]
+        if self.relation_mode == "adaptive":
+            log_pi = F.log_softmax(self.relation_assignment, dim=-1)
+            relation_log_pi = log_pi.transpose(0, 1)[relation_types]
+        elif self.relation_mode == "fixed":
+            allowed = relation_types[:, None] == self.slot_relations[None, :]
+            relation_log_pi = cosine_scores.new_zeros(allowed.shape).masked_fill(~allowed, -torch.inf)
+        else:
+            relation_log_pi = cosine_scores.new_zeros((len(relation_types), self.slots))
         scores = cosine_scores + relation_log_pi
         weights = scores.softmax(dim=-1)
         retrieved = torch.matmul(weights, self.values)
@@ -64,6 +76,13 @@ class KeyValueMemory(nn.Module):
         return retrieved, weights, evidence
 
     def assignment_statistics(self) -> dict[str, list]:
+        if self.relation_mode == "fixed":
+            assignment = F.one_hot(self.slot_relations, num_classes=3)
+            return {
+                "relation_names": ["null", "directed", "reciprocal"],
+                "slot_assignment_distribution": assignment.cpu().tolist(),
+                "effective_memory_capacity": assignment.sum(dim=0).cpu().tolist(),
+            }
         if self.relation_assignment is None:
             return {}
         assignment = self.relation_assignment.softmax(dim=-1)

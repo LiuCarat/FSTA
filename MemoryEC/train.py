@@ -70,15 +70,17 @@ def run_epoch(
                     adj[:, source, target] + 2 * adj[:, target, source]
                 ).long()
                 relation_logits = aux["relation_logits"][:, source, target]
-                memory_logits = aux["memory_logits"][:, source, target]
                 relation_loss = F.cross_entropy(
                     relation_logits.reshape(-1, 4),
                     relation_target.reshape(-1),
                 )
-                memory_loss = F.cross_entropy(
-                    memory_logits.reshape(-1, 4),
-                    relation_target.reshape(-1),
-                )
+                memory_loss = logits.new_zeros(())
+                if aux["memory_logits"] is not None:
+                    memory_logits = aux["memory_logits"][:, source, target]
+                    memory_loss = F.cross_entropy(
+                        memory_logits.reshape(-1, 4),
+                        relation_target.reshape(-1),
+                    )
                 loss_edge = masked_bce_loss(logits, adj)
                 objective_loss = relation_loss + lambda_memory * memory_loss
                 if use_edge_loss:
@@ -90,11 +92,12 @@ def run_epoch(
                 loss_totals["loss_edge"] += float(loss_edge.detach()) * pair_count
                 loss_totals["objective_loss"] += float(objective_loss.detach()) * pair_count
                 total_pairs += pair_count
-                usage = aux["memory_weights"][:, source, target].mean(dim=(0, 1))
-                if slot_usage is None:
-                    slot_usage = usage.detach() * pair_count
-                else:
-                    slot_usage += usage.detach() * pair_count
+                if aux["memory_weights"] is not None:
+                    usage = aux["memory_weights"][:, source, target].mean(dim=(0, 1))
+                    if slot_usage is None:
+                        slot_usage = usage.detach() * pair_count
+                    else:
+                        slot_usage += usage.detach() * pair_count
             else:
                 logits = model(bold)
                 loss = masked_bce_loss(logits, adj)
@@ -119,6 +122,7 @@ def run_epoch(
     metrics: dict = {}
     if model.memory_mode == "pair":
         metrics.update({name: value / total_pairs for name, value in loss_totals.items()})
+    if slot_usage is not None:
         relation_usage = slot_usage / total_pairs
         named_usage = {
             "null_slot_utilization": relation_usage[0],
@@ -131,7 +135,7 @@ def run_epoch(
             candidate_usage, candidate_usage, p=1
         ).cpu().tolist()
         metrics.update(model.memory.assignment_statistics())
-    else:
+    elif model.memory_mode != "pair":
         metrics["bce_loss"] = total_loss / total_edges
     if not training:
         scene_metrics = [
@@ -194,6 +198,9 @@ def train(arguments: argparse.Namespace) -> None:
         max_lag=getattr(arguments, "max_lag", 3),
         interaction_dim=getattr(arguments, "interaction_dim", 16),
         interaction_lags=getattr(arguments, "interaction_lags", (1, 2, 3)),
+        query_mode=getattr(arguments, "query_mode", "hybrid"),
+        memory_variant=getattr(arguments, "memory_variant", "adaptive"),
+        decoder_mode=getattr(arguments, "decoder_mode", "relation_heads"),
     ).to(device)
     lambda_memory = getattr(arguments, "lambda_memory", 0.1)
     use_edge_loss = getattr(arguments, "use_edge_loss", True)

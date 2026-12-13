@@ -110,7 +110,8 @@ def print_run_parameters(arguments) -> None:
     )
     parameters = {
         **{key: getattr(arguments, key) for key in keys if hasattr(arguments, key)},
-        "query_mode": "hybrid",
+        "query_mode": getattr(arguments, "query_mode", "hybrid"),
+        "memory_variant": getattr(arguments, "memory_variant", "adaptive"),
     }
     print("Parameters: " + json.dumps(parameters, ensure_ascii=False, default=str), flush=True)
 
