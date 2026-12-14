@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from MemoryEC.data.simulation.loader import PROCESSED_DIR, base_network, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
-from MemoryEC.analysis.scripts.common import resolve_device, role_mapping
+from MemoryEC.analysis.common import resolve_device, role_mapping
 
 
 RELATION_NAMES = ("00 Null", "10 Forward", "01 Reverse", "11 Reciprocal")

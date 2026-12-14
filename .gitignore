@@ -27,7 +27,6 @@ PR-EC/outputs/
 *.npz
 *.part
 PR_EC/rebuttal.zip
-MemoryEC/analysis/results
 
 # IDE
 .vscode/
