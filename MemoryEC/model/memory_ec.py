@@ -5,7 +5,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from MemoryEC.model.decoder import initialize_decoder, pair_memory_forward
 from MemoryEC.model.memory import KeyValueMemory
+from MemoryEC.model.query import DirectedPairQuery, LearnableTemporalInteraction
 from MemoryEC.model.spatial import SpatialAttention
 from MemoryEC.model.tcn import SharedTCN
 from MemoryEC.utils import normalize_per_roi
@@ -17,84 +19,6 @@ MEMORY_MODES = {
     "st_global_memory": "global",
     "st_pair_memory": "pair",
 }
-
-
-class LearnableTemporalInteraction(nn.Module):
-    def __init__(
-        self,
-        hidden_dim: int,
-        interaction_dim: int,
-        lags: tuple[int, ...],
-    ) -> None:
-        super().__init__()
-        self.interaction_dim = interaction_dim
-        self.lags = tuple(lags)
-        self.source_projection = nn.Linear(hidden_dim, interaction_dim)
-        self.target_projection = nn.Linear(hidden_dim, interaction_dim)
-        self.fusion = nn.Sequential(
-            nn.Linear(interaction_dim * len(self.lags), interaction_dim),
-            nn.GELU(),
-            nn.LayerNorm(interaction_dim),
-        )
-
-    def forward(self, temporal: torch.Tensor) -> torch.Tensor:
-        source = self.source_projection(temporal)
-        target = self.target_projection(temporal)
-        interactions = []
-        for lag in self.lags:
-            forward = source[:, :-lag, :, None, :] * target[:, lag:, None, :, :]
-            interactions.append(forward.mean(dim=1))
-        return self.fusion(torch.cat(interactions, dim=-1))
-
-
-class DirectedPairQuery(nn.Module):
-    def __init__(
-        self,
-        hidden_dim: int = 32,
-        max_lag: int = 3,
-        interaction_dim: int = 16,
-        query_mode: str = "hybrid",
-    ) -> None:
-        super().__init__()
-        self.max_lag = max_lag
-        self.use_raw_lag = query_mode in ("hybrid", "lag")
-        self.use_interaction = query_mode in ("hybrid", "interaction")
-        input_dim = 3 * hidden_dim
-        input_dim += 2 * max_lag if self.use_raw_lag else 0
-        input_dim += 2 * interaction_dim if self.use_interaction else 0
-        self.projection = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.GELU(),
-            nn.LayerNorm(hidden_dim),
-        )
-
-    def lag_features(self, x: torch.Tensor) -> torch.Tensor:
-        features = []
-        for lag in range(1, self.max_lag + 1):
-            earlier = x[:, :-lag]
-            later = x[:, lag:]
-            source_to_target = torch.einsum("bti,btj->bij", earlier, later)
-            features.append(source_to_target / earlier.shape[1])
-        return torch.stack(features, dim=-1)
-
-    def forward(
-        self,
-        node_features: torch.Tensor,
-        x: torch.Tensor,
-        interaction: torch.Tensor | None,
-    ) -> torch.Tensor:
-        nodes = node_features.shape[1]
-        source = node_features[:, :, None, :].expand(-1, -1, nodes, -1)
-        target = node_features[:, None, :, :].expand(-1, nodes, -1, -1)
-        global_context = node_features.mean(dim=1)[:, None, None, :].expand_as(source)
-        features = [source, target]
-        if self.use_raw_lag:
-            forward_lag = self.lag_features(x)
-            features.extend((forward_lag, forward_lag.transpose(1, 2)))
-        if self.use_interaction:
-            features.extend((interaction, interaction.transpose(1, 2)))
-        features.append(global_context)
-        return self.projection(torch.cat(features, dim=-1))
 
 
 class MemoryEC(nn.Module):
@@ -152,37 +76,7 @@ class MemoryEC(nn.Module):
             self.memory = None
             self.gate = None
 
-        if self.memory_mode == "pair":
-            self.decoder_backbone = nn.Sequential(
-                nn.Linear(hidden_dim + 1, hidden_dim),
-                nn.GELU(),
-                nn.Dropout(dropout),
-            )
-            if decoder_mode == "relation_heads":
-                self.null_head = nn.Linear(hidden_dim, 1)
-                self.directed_head = nn.Linear(hidden_dim, 1)
-                self.reciprocal_head = nn.Linear(hidden_dim, 1)
-                self.shared_head = None
-            elif decoder_mode == "shared":
-                self.null_head = None
-                self.directed_head = None
-                self.reciprocal_head = None
-                self.shared_head = nn.Linear(hidden_dim, 1)
-            else:
-                raise ValueError(f"Unsupported decoder mode: {decoder_mode}")
-            self.decoder = None
-        else:
-            self.decoder_backbone = None
-            self.null_head = None
-            self.directed_head = None
-            self.reciprocal_head = None
-            self.shared_head = None
-            self.decoder = nn.Sequential(
-                nn.Linear(hidden_dim, hidden_dim),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(hidden_dim, 1),
-            )
+        initialize_decoder(self, hidden_dim, dropout, decoder_mode)
 
     @classmethod
     def from_config(cls, config: dict) -> MemoryEC:
@@ -193,50 +87,7 @@ class MemoryEC(nn.Module):
         self,
         query: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
-        reverse_query = query.transpose(1, 2)
-        symmetric_query = (query + reverse_query) / 2
-        candidates = torch.stack(
-            (symmetric_query, query, reverse_query, symmetric_query),
-            dim=-2,
-        )
-        memory_weights = None
-        gate = None
-        memory_evidence = candidates.new_zeros(candidates.shape[:-1])
-        fused = candidates
-        if self.memory is not None:
-            relation_types = torch.tensor((0, 1, 1, 2), device=query.device)
-            retrieved, memory_weights, memory_evidence = self.memory.retrieve_relations(
-                candidates,
-                relation_types,
-            )
-            gate = torch.sigmoid(self.gate(torch.cat((candidates, retrieved), dim=-1)))
-            fused = candidates + gate * retrieved
-        decoder_input = torch.cat((fused, memory_evidence.unsqueeze(-1)), dim=-1)
-        decoded = self.decoder_backbone(decoder_input)
-        if self.decoder_mode == "relation_heads":
-            relation_logits = torch.cat(
-                (
-                    self.null_head(decoded[..., 0, :]),
-                    self.directed_head(decoded[..., 1, :]),
-                    self.directed_head(decoded[..., 2, :]),
-                    self.reciprocal_head(decoded[..., 3, :]),
-                ),
-                dim=-1,
-            )
-        else:
-            relation_logits = self.shared_head(decoded).squeeze(-1)
-        edge_logits = torch.logsumexp(relation_logits[..., (1, 3)], dim=-1)
-        edge_logits = edge_logits - torch.logsumexp(
-            relation_logits[..., (0, 2)],
-            dim=-1,
-        )
-        return edge_logits, {
-            "relation_logits": relation_logits,
-            "relation_probs": relation_logits.softmax(dim=-1),
-            "memory_logits": memory_evidence if self.memory is not None else None,
-            "memory_weights": memory_weights,
-            "gate": gate,
-        }
+        return pair_memory_forward(self, query)
 
     def config(self) -> dict:
         return {

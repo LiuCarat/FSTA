@@ -19,7 +19,7 @@ venv/
 out/
 outputs/
 PR_EC/outputs/
-PR-EC/outputs/
+MemoryEC/outputs
 *.pt
 *.pth
 *.ckpt
