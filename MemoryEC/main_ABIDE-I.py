@@ -30,7 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from MemoryEC import real_main as simulation_transfer
+from MemoryEC import main_MTLnet as simulation_transfer
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device
 from MemoryEC.utils import configure_determinism, save_json, set_seed
