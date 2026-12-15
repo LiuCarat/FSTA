@@ -11,9 +11,9 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from MemoryEC.augmentation import build_temporal_smoothing
 from MemoryEC.data.simulation.loader import make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
+from MemoryEC.utils.augmentation import build_temporal_smoothing
 from MemoryEC.utils import (
     count_parameters,
     directed_metrics,

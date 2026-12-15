@@ -13,11 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 import torch
 
-from MemoryEC.augmentation import build_temporal_smoothing
 from MemoryEC.data.real.loader import load_mtlnet
 from MemoryEC.data.simulation.loader import SPLITS_PATH, load_splits, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device, run_epoch
+from MemoryEC.utils.augmentation import build_temporal_smoothing
 from MemoryEC.utils import adaptive_threshold, configure_determinism, print_run_parameters, save_json, set_seed, zero_diagonal
 
 
@@ -154,10 +154,6 @@ def train_full_simulation(
                 "model_state": model.state_dict(),
                 "model_config": model.config(),
                 "epoch": epoch,
-                "selection": args.checkpoint_selection,
-                "selection_metric": "training_total_loss",
-                "training_loss": train_loss,
-                "training_metrics": train_metrics,
             }, selected_path)
 
 
@@ -206,82 +202,18 @@ def reference_edge_rows(
         })
     return rows
 
-
-def save_reference_comparison_figure(
-    edge_rows: list[dict],
-    roi_names: np.ndarray,
-    side: str,
-    path: Path,
-) -> None:
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import FancyArrowPatch
-
-    angles = np.linspace(np.pi / 2, np.pi / 2 + 2 * np.pi, len(roi_names), endpoint=False)
-    positions = {
-        str(name): np.array([np.cos(angle), np.sin(angle)])
-        for name, angle in zip(roi_names, angles)
-    }
-    colors = {"matched": "black", "extra": "#16a34a", "missed": "#dc2626"}
-    figure, axis = plt.subplots(figsize=(7, 7))
-    for row in edge_rows:
-        source = positions[row["source_roi"]]
-        target = positions[row["target_roi"]]
-        direction = target - source
-        distance = np.linalg.norm(direction)
-        start = source + direction / distance * 0.13
-        end = target - direction / distance * 0.13
-        bend = 0.14 if row["source_roi"] < row["target_roi"] else -0.14
-        axis.add_patch(FancyArrowPatch(
-            start,
-            end,
-            arrowstyle="-|>",
-            mutation_scale=13,
-            linewidth=1.8,
-            color=colors[row["status"]],
-            connectionstyle=f"arc3,rad={bend}",
-            alpha=0.9,
-        ))
-    for name, position in positions.items():
-        axis.scatter(*position, s=950, color="white", edgecolor="#334155", linewidth=1.8, zorder=3)
-        axis.text(*position, name, ha="center", va="center", fontsize=9, fontweight="bold", zorder=4)
-    counts = {status: sum(row["status"] == status for row in edge_rows) for status in colors}
-    axis.legend(
-        handles=[
-            Line2D([0], [0], color=colors[status], lw=2, label=f"{label}: {counts[status]}")
-            for status, label in (
-                ("matched", "Matched reference"),
-                ("extra", "Extra predicted"),
-                ("missed", "Missed reference"),
-            )
-        ],
-        loc="lower center",
-        frameon=False,
-    )
-    axis.set_title(f"MTLnet {side.capitalize()} Hemisphere", fontsize=14)
-    axis.set_xlim(-1.35, 1.35)
-    axis.set_ylim(-1.45, 1.25)
-    axis.set_aspect("equal")
-    axis.axis("off")
-    figure.tight_layout()
-    figure.savefig(path, dpi=200, bbox_inches="tight")
-    plt.close(figure)
-
-
 def infer_repeat(
     directory: Path,
     args: argparse.Namespace,
     repeat: int,
-    expected_seed: int,
-) -> dict:
+) -> None:
     selected_path = checkpoint_path(
         directory / f"repeat_{repeat:02d}",
         args.checkpoint_selection,
     )
     model = load_checkpoint(selected_path, args.device)
-    inference_dir = directory / "inference" / f"repeat_{repeat:02d}"
+    inference_dir = directory / f"repeat_{repeat:02d}"
     inference_dir.mkdir(parents=True, exist_ok=True)
-    summaries = []
     for side in selected_hemispheres(args.hemisphere):
         subject_probability, group_probability, reference, roi_names, _ = infer_mtlnet_subjects(
             model, side, args
@@ -290,47 +222,23 @@ def infer_repeat(
         group_binary = (group_probability >= threshold).astype(np.uint8)
         np.fill_diagonal(group_binary, 0)
         edge_rows = reference_edge_rows(group_binary, reference, group_probability, roi_names)
-        write_csv(edge_rows, inference_dir / f"{side}_reference_edge_comparison.csv")
-        save_reference_comparison_figure(
-            edge_rows,
-            roi_names,
-            side,
-            inference_dir / f"{side}_reference_edge_comparison.png",
-        )
+        write_csv(edge_rows, inference_dir / f"{side}_edges.csv")
         counts = {status: sum(row["status"] == status for row in edge_rows) for status in ("matched", "extra", "missed")}
-        summaries.append({
-            "hemisphere": side,
-            "threshold": threshold,
-            **counts,
-        })
         print(
-            f"{side}: subjects={subject_probability.shape[0]} "
+            f"{side}: subjects={subject_probability.shape[0]} threshold={threshold:.6f} "
             f"matched={counts['matched']} extra={counts['extra']} missed={counts['missed']}",
             flush=True,
         )
-    return {
-        "repeat": repeat,
-        "seed": expected_seed,
-        "hemispheres": summaries,
-    }
 
 
 def infer_all_repeats(directory: Path, args: argparse.Namespace) -> None:
-    runs = []
     for repeat, seed in enumerate(args.seeds, 1):
         print(
             f"\nRepeat {repeat}/{len(args.seeds)}, seed={seed}: "
             "model frozen for MTLnet inference",
             flush=True,
         )
-        runs.append(infer_repeat(directory, args, repeat, seed))
-    save_json(
-        {
-            "seeds": args.seeds,
-            "runs": runs,
-        },
-        directory / "inference" / "inference_summary.json",
-    )
+        infer_repeat(directory, args, repeat)
 
 
 def config(args: argparse.Namespace) -> dict:

@@ -13,20 +13,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from sklearn.metrics import (
-    accuracy_score,
-    average_precision_score,
-    f1_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-)
-from sklearn.model_selection import GridSearchCV, StratifiedGroupKFold
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -34,6 +22,11 @@ from MemoryEC import main_MTLnet as simulation_transfer
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device
 from MemoryEC.utils import configure_determinism, save_json, set_seed
+from MemoryEC.utils.classification import (
+    DEFAULT_CLASSIFIER_CONFIG,
+    evaluate_grouped_svm,
+    print_fold_summary,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -42,6 +35,7 @@ ROI_DIR = DATA_DIR / "cpac" / "filt_noglobal"
 PHENOTYPE_PATH = DATA_DIR / "Phenotypic_Processing.csv"
 OUTPUT_DIR = PROJECT_ROOT / "MemoryEC" / "outputs" / "classification"
 ROI_COUNT = 90
+INFERENCE_BATCH_SIZE = 16
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -70,12 +64,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--smoothing-min", type=float, default=0.15)
     parser.add_argument("--smoothing-max", type=float, default=0.35)
 
-    parser.add_argument("--inference-batch-size", type=int, default=16)
-    parser.add_argument("--outer-folds", type=int, default=5)
-    parser.add_argument("--inner-folds", type=int, default=3)
-    parser.add_argument("--roi-dir", type=Path, default=ROI_DIR)
-    parser.add_argument("--phenotype", type=Path, default=PHENOTYPE_PATH)
-    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     return parser.parse_args(argv)
 
 
@@ -204,21 +192,6 @@ def extract_ec_features(
     return features, metadata
 
 
-def make_cv(seed: int, folds: int) -> StratifiedGroupKFold:
-    return StratifiedGroupKFold(n_splits=folds, shuffle=True, random_state=seed)
-
-
-def classification_metrics(y_true: np.ndarray, score: np.ndarray, prediction: np.ndarray) -> dict:
-    return {
-        "accuracy": float(accuracy_score(y_true, prediction)),
-        "precision": float(precision_score(y_true, prediction, zero_division=0)),
-        "recall": float(recall_score(y_true, prediction, zero_division=0)),
-        "f1": float(f1_score(y_true, prediction, zero_division=0)),
-        "auroc": float(roc_auc_score(y_true, score)),
-        "auprc": float(average_precision_score(y_true, score)),
-    }
-
-
 def evaluate_svm(
     features: np.ndarray,
     subjects: list[dict],
@@ -226,86 +199,35 @@ def evaluate_svm(
     args: argparse.Namespace,
 ) -> tuple[list[dict], list[dict]]:
     labels = np.asarray([subject["label"] for subject in subjects], dtype=np.int8)
-    sites = np.asarray([subject["site"] for subject in subjects])
-    predictions = np.full(len(subjects), -1, dtype=np.int8)
-    scores = np.full(len(subjects), np.nan, dtype=np.float64)
-    folds = np.full(len(subjects), -1, dtype=np.int16)
-    fold_rows = []
-
-    outer_cv = make_cv(seed, args.outer_folds)
-    c_values = [1, 5, 10]
-    parameter_grid = {"svc__C": c_values}
-    candidate_count = len(c_values)
-    for fold, (train_index, test_index) in enumerate(
-        outer_cv.split(features, labels, sites), start=1
-    ):
-        print(
-            f"SVM seed={seed}: outer fold {fold}/{args.outer_folds} "
-            f"train={len(train_index)} test={len(test_index)}; ",
-            flush=True,
-        )
-        inner_cv = make_cv(seed + fold, args.inner_folds)
-        pipeline = make_pipeline(
-            StandardScaler(),
-            SVC(
-                kernel="rbf",
-                gamma="scale",
-                class_weight="balanced",
-                probability=True,
-                random_state=seed,
-            ),
-        )
-        search = GridSearchCV(
-            pipeline,
-            parameter_grid,
-            scoring="roc_auc",
-            cv=inner_cv,
-            n_jobs=1,
-            refit=True,
-        )
-        search.fit(features[train_index], labels[train_index], groups=sites[train_index])
-        fold_score = search.predict_proba(features[test_index])[:, 1]
-        fold_prediction = (fold_score >= 0.5).astype(np.int8)
-        predictions[test_index] = fold_prediction
-        scores[test_index] = fold_score
-        folds[test_index] = fold
-        metric_row = classification_metrics(labels[test_index], fold_score, fold_prediction)
-        best_params = search.best_params_
-        best_kernel = "rbf"
-        best_gamma = "scale"
-        fold_rows.append(
-            {
-                "seed": seed,
-                "fold": fold,
-                "train_subjects": len(train_index),
-                "test_subjects": len(test_index),
-                "train_sites": len(set(sites[train_index])),
-                "test_sites": len(set(sites[test_index])),
-                "best_kernel": best_kernel,
-                "best_c": float(best_params["svc__C"]),
-                "best_gamma": best_gamma,
-                **metric_row,
-            }
-        )
-        print(
-            f"Fold {fold:02d} best model: C={best_params['svc__C']:g} |"
-            + " | ".join(f"{METRIC_LABELS[key]} {format_metric(metric_row[key])}" for key in METRIC_ORDER),
-            flush=True,
-        )
-
+    groups = np.asarray([subject["site"] for subject in subjects])
+    fold_rows, generic_predictions = evaluate_grouped_svm(
+        features,
+        labels,
+        groups,
+        seed,
+        config=DEFAULT_CLASSIFIER_CONFIG,
+        positive_label=1,
+        sample_ids=[subject["subject_id"] for subject in subjects],
+        class_names={0: "Control", 1: "ASD"},
+    )
     prediction_rows = [
         {
-            "seed": seed,
-            "fold": int(folds[index]),
-            "subject_id": subject["subject_id"],
-            "site": subject["site"],
-            "diagnosis": subject["diagnosis"],
-            "label_asd": int(labels[index]),
-            "asd_probability": float(scores[index]),
-            "prediction": "ASD" if predictions[index] else "Control",
+            "seed": row["seed"],
+            "fold": row["fold"],
+            "subject_id": row["sample_id"],
+            "site": row["group"],
+            "diagnosis": row["true_class"],
+            "label_asd": row["true_label"],
+            "asd_probability": row["positive_probability"],
+            "prediction": row["predicted_class"],
         }
-        for index, subject in enumerate(subjects)
+        for row in generic_predictions
     ]
+    for row in fold_rows:
+        row["train_subjects"] = row.pop("train_samples")
+        row["test_subjects"] = row.pop("test_samples")
+        row["train_sites"] = row.pop("train_groups")
+        row["test_sites"] = row.pop("test_groups")
     return fold_rows, prediction_rows
 
 
@@ -328,37 +250,6 @@ def next_run_directory(output_dir: Path, run_name: str) -> Path:
         if not candidate.exists():
             return candidate
         run_index += 1
-
-
-METRIC_ORDER = (
-    "accuracy",
-    "precision",
-    "recall",
-    "f1",
-    "auroc",
-    "auprc",
-)
-METRIC_LABELS = {
-    "accuracy": "Accuracy",
-    "precision": "Precision",
-    "recall": "Recall",
-    "f1": "F1 score",
-    "auroc": "AUROC",
-    "auprc": "AUPRC",
-}
-
-
-def format_metric(value: float) -> str:
-    return f"{100 * value:.2f}"
-
-
-def print_fold_summary(seed: int, fold_rows: list[dict]) -> None:
-    folds = fold_rows
-    print(f"\n5-fold", flush=True)
-    print("Metric       | " + " | ".join(f"{METRIC_LABELS[key]:>9}" for key in METRIC_ORDER), flush=True)
-    means = [np.mean([row[metric] for row in folds]) * 100 for metric in METRIC_ORDER]
-    standard_deviations = [np.std([row[metric] for row in folds], ddof=1) * 100 for metric in METRIC_ORDER]
-    print("Mean ± SD    | " + " | ".join(f"{mean:.2f} ± {sd:.2f}" for mean, sd in zip(means, standard_deviations)), flush=True)
 
 
 def run_seed(
@@ -390,41 +281,17 @@ def run_seed(
         model,
         subjects,
         args.device,
-        args.inference_batch_size,
+        INFERENCE_BATCH_SIZE,
     )
     print(
         f"EC features ready: shape={features.shape}; ROI=AAL{feature_metadata['roi_count']}; ",
         flush=True,
     )
-    model_config = model.config()
     del model
 
     seed_dir = run_dir / f"seed_{seed}"
     fold_rows, prediction_rows = evaluate_svm(features, subjects, seed, args)
-    for row in fold_rows:
-        row["checkpoint"] = str(checkpoint_path.relative_to(run_dir))
-        row["feature_count"] = features.shape[1]
-    for row in prediction_rows:
-        row["checkpoint"] = str(checkpoint_path.relative_to(run_dir))
-    write_csv(seed_dir / "classification_metrics.csv", fold_rows)
     write_csv(seed_dir / "subject_predictions.csv", prediction_rows)
-    save_json(
-        {
-            "seed": seed,
-            "checkpoint": str(checkpoint_path),
-            "model_config": model_config,
-            "feature_extraction": feature_metadata,
-            "svm": {
-                "kernel": "rbf",
-                "gamma": "scale",
-                "candidate_c_values": [0.1, 1, 5, 10],
-                "outer_cv": "StratifiedGroupKFold grouped by acquisition site",
-                "inner_cv": "StratifiedGroupKFold grouped by acquisition site",
-                "probability_threshold": 0.5,
-            },
-        },
-        seed_dir / "run_metadata.json",
-    )
     return fold_rows, prediction_rows
 
 
@@ -432,21 +299,25 @@ def main(args: argparse.Namespace | None = None) -> None:
     args = args or parse_args()
     configure_determinism()
     args.device = str(resolve_device(args.device))
-    args.output_dir = args.output_dir.resolve()
+    output_dir = OUTPUT_DIR.resolve()
+    c_label = "-".join(f"{value:g}" for value in DEFAULT_CLASSIFIER_CONFIG.c_values)
     run_name = (
         f"MemoryEC_ABIDE-I_C-PAC_{args.checkpoint_selection}_"
         f"seeds{'-'.join(map(str, args.seeds))}_"
         f"lag{args.max_lag}_i{args.interaction_dim}_"
-        "svm-rbf-scale_c0.1-1-5-10"
+        f"svm-rbf-scale_c{c_label}"
     )
-    run_dir = next_run_directory(args.output_dir, run_name)
+    run_dir = next_run_directory(output_dir, run_name)
     if run_dir.name != run_name:
         print(f"Output already exists; saving this repeat to: {run_dir}", flush=True)
 
-    subjects = collect_subjects(args.roi_dir, args.phenotype)
+    subjects = collect_subjects(ROI_DIR, PHENOTYPE_PATH)
     scenes = simulation_transfer.all_simulation_scenes()
-    if len(subjects) < args.outer_folds:
-        raise ValueError(f"Only {len(subjects)} labeled subjects for {args.outer_folds} folds")
+    if len(subjects) < DEFAULT_CLASSIFIER_CONFIG.outer_folds:
+        raise ValueError(
+            f"Only {len(subjects)} labeled subjects for "
+            f"{DEFAULT_CLASSIFIER_CONFIG.outer_folds} folds"
+        )
     run_dir.mkdir(parents=True)
     save_json(
         {
@@ -469,11 +340,15 @@ def main(args: argparse.Namespace | None = None) -> None:
                 )
             },
             "classification_parameters": {
-                "outer_folds": args.outer_folds,
-                "inner_folds": args.inner_folds,
+                "roi_count": ROI_COUNT,
+                "feature_count": ROI_COUNT * (ROI_COUNT - 1),
+                "feature_type": "continuous directed EC probabilities",
+                "outer_folds": DEFAULT_CLASSIFIER_CONFIG.outer_folds,
+                "inner_folds": DEFAULT_CLASSIFIER_CONFIG.inner_folds,
                 "svm_kernel": "rbf",
                 "svm_gamma": "scale",
-                "svm_c": [0.1, 1, 5, 10],
+                "svm_c": list(DEFAULT_CLASSIFIER_CONFIG.c_values),
+                "probability_threshold": DEFAULT_CLASSIFIER_CONFIG.probability_threshold,
                 "site_grouped_cv": True,
                 "thresholding_memoryec_output": False,
             },
@@ -489,11 +364,11 @@ def main(args: argparse.Namespace | None = None) -> None:
                 "hidden_dim": args.hidden_dim,
                 "checkpoint_selection": args.checkpoint_selection,
                 "smoothing": args.use_temporal_smoothing,
-                "outer_folds": args.outer_folds,
-                "inner_folds": args.inner_folds,
+                "outer_folds": DEFAULT_CLASSIFIER_CONFIG.outer_folds,
+                "inner_folds": DEFAULT_CLASSIFIER_CONFIG.inner_folds,
                 "svm_kernel": "rbf",
                 "svm_gamma": "scale",
-                "svm_c": [0.1, 1, 5, 10],
+                "svm_c": list(DEFAULT_CLASSIFIER_CONFIG.c_values),
                 "subjects": len(subjects),
                 "sites": len({subject['site'] for subject in subjects}),
             },

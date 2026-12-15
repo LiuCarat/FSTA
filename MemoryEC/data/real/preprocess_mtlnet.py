@@ -13,7 +13,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SOURCE = REPO_ROOT / "dataset" / "MTLnet" / "functional"
-DEFAULT_OUTPUT = Path(__file__).resolve().parent / "MTLnet" / "processed"
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "processed"
 SIDES = {"left": "L", "right": "R"}
 ROI_SOURCES = {
     "CA1": ("CA1",),

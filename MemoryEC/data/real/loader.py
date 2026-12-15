@@ -8,7 +8,7 @@ import numpy as np
 
 
 DATA_DIR = Path(__file__).resolve().parent.parent
-MTLNET_PROCESSED_DIR = DATA_DIR / "real" / "MTLnet" / "processed"
+MTLNET_PROCESSED_DIR = DATA_DIR / "real" / "processed"
 
 
 def load_mtlnet(
