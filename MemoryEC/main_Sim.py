@@ -133,20 +133,17 @@ def train_and_select(args: argparse.Namespace, split: dict, directory: Path) -> 
     options.update(output_dir=directory, split_scenes=split, model_type=MODEL_NAME)
     train(argparse.Namespace(**options))
     checkpoint_path = directory / f"{MODEL_NAME}_best.pt"
-    _, checkpoint = load_model(checkpoint_path, args.device)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
     return {
         "checkpoint": str(checkpoint_path),
-        "checkpoint_epoch": checkpoint["epoch"], "checkpoint_selection": "val_loss",
+        "checkpoint_epoch": checkpoint["epoch"],
+        "checkpoint_selection": "val_loss",
     }
 
 
-def run_model(args: argparse.Namespace, split: dict, directory: Path) -> list[dict]:
+def run_model(args, split, directory):
     selection = train_and_select(args, split, directory)
-    save_json({
-        **selection,
-        "selection_criterion": "minimum validation BCE",
-        "test_used_for_selection": False,
-    }, directory / "validation_selection.json")
     return evaluate_selection(args, split, directory, selection)
 
 
@@ -184,7 +181,10 @@ def protocol(args: argparse.Namespace, families: dict) -> dict:
         },
         "splits": {str(fold): fold_split(fold, families) for fold in range(1, 10)},
         "checkpoint_selection": "minimum validation BCE; early stopping on the same metric",
-        "threshold_selection": "per-scene ratio",
+        "threshold_selection": {
+            "method": "per-scene ratio",
+            "ratio": args.ratio,
+        },
     }
 
 
@@ -258,7 +258,6 @@ def summarize(directory: Path, config: dict, ratio: float) -> None:
                 for statistic in ("mean", "repeat_std"):
                     wide[f"{row['variant']}_{row['method']}_{metric}_{statistic}"] = row[f"{metric}_{statistic}"]
         wide_rows.append(wide)
-    write_csv(wide_rows, directory / "network_table.csv")
     save_json({"complete_test_families": complete_folds, "complete_nine_fold": len(complete_folds) == 9,
                "seeds": config["seeds"], "threshold_method": "ratio",
                "ratio": ratio, "primary": "ratio"},
@@ -269,8 +268,14 @@ def summarize(directory: Path, config: dict, ratio: float) -> None:
 def prepare_training_output(directory: Path, config: dict, folds: list[int]) -> None:
     config_path = directory / "config.json"
     saved_config = read_json(config_path) if config_path.is_file() else None
-    if saved_config is not None and saved_config.get("threshold_selection", "").endswith("per-scene ratio"):
-        saved_config["threshold_selection"] = "per-scene ratio"
+    if saved_config is not None:
+        threshold_config = saved_config.get("threshold_selection")
+    if isinstance(threshold_config, str):
+        if threshold_config.endswith("per-scene ratio"):
+            saved_config["threshold_selection"] = {
+                "method": "per-scene ratio",
+                "ratio": config["threshold_selection"]["ratio"],
+            }
     if saved_config is not None:
         saved_config["training"].setdefault("memory_variant", "adaptive")
     if directory.exists() and saved_config != config:
@@ -341,9 +346,6 @@ def main(args: argparse.Namespace | None = None, output_directory: Path | None =
         for fold in folds:
             split = config["splits"][str(fold)]
             fold_dir = directory / f"repeat_{repeat:02d}" / f"fold_{fold:02d}"
-            save_json({"repeat": repeat, "seed": seed, "scenes": split,
-                       "families": {part: sorted({base_network(scene) for scene in scenes})
-                                    for part, scenes in split.items()}}, fold_dir / "split.json")
             options = vars(args).copy()
             options.update(repeat=repeat, seed=seed, fold=fold, device=device)
             print(f"\nRepeat {repeat}/{len(args.seeds)}, fold={fold}, seed={seed}", flush=True)

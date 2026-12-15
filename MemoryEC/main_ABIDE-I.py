@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import math
 import re
 import sys
@@ -18,7 +17,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from MemoryEC import main_MTLnet as simulation_transfer
+from MemoryEC.pretrain import (
+    TRAINING_ARGUMENT_KEYS,
+    add_pretraining_arguments,
+    all_simulation_scenes,
+    train_or_reuse,
+)
 from MemoryEC.model.memory_ec import MemoryEC
 from MemoryEC.train import resolve_device
 from MemoryEC.utils import configure_determinism, save_json, set_seed
@@ -40,30 +44,7 @@ INFERENCE_BATCH_SIZE = 16
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42])
-
-    parser.add_argument("--hidden-dim", type=int, default=64)
-    parser.add_argument("--memory-slots", type=int, default=128)
-    parser.add_argument("--attention-heads", type=int, default=2)
-    parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--learning-rate", type=float, default=0.001)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=500)
-    parser.add_argument("--checkpoint-selection", choices=("final", "best"), default="best")
-    parser.add_argument("--patience", type=int, default=20)
-    parser.add_argument("--min-delta", type=float, default=1e-5)
-    parser.add_argument("--lambda-memory", type=float, default=0.3)
-
-    parser.add_argument("--max-lag", type=int, default=5) # 5
-    parser.add_argument("--interaction-dim", type=int, default=16)
-    parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
-
-    parser.add_argument("--use-temporal-smoothing", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--smoothing-prob", type=float, default=0.4)
-    parser.add_argument("--smoothing-min", type=float, default=0.15)
-    parser.add_argument("--smoothing-max", type=float, default=0.35)
-
+    add_pretraining_arguments(parser)
     return parser.parse_args(argv)
 
 
@@ -254,23 +235,24 @@ def next_run_directory(output_dir: Path, run_name: str) -> Path:
 
 def run_seed(
     args: argparse.Namespace,
-    seed_index: int,
     seed: int,
     subjects: list[dict],
     scenes: list[str],
     run_dir: Path,
-) -> tuple[list[dict], list[dict]]:
+) -> list[dict]:
     set_seed(seed)
-    repeat_dir = run_dir / f"seed_{seed}" / "simulation_pretrain"
-    repeat_dir.mkdir(parents=True)
+    seed_dir = run_dir / f"seed_{seed}"
+    seed_dir.mkdir(parents=True, exist_ok=True)
     print(
-        f"Simulation pretraining: seed={seed}; scenes={len(scenes)}; "
+        f"Preparing simulation checkpoint: seed={seed}; scenes={len(scenes)}; "
         f"checkpoint={args.checkpoint_selection}",
         flush=True,
     )
-    simulation_transfer.train_full_simulation(args, seed_index, seed, repeat_dir, scenes)
-    checkpoint_path = simulation_transfer.checkpoint_path(repeat_dir, args.checkpoint_selection)
-    print(f"Frozen checkpoint: {checkpoint_path}", flush=True)
+    checkpoint_path = train_or_reuse(args, seed, scenes)
+    save_json(
+        {"seed": seed, "checkpoint": str(checkpoint_path.resolve())},
+        seed_dir / "checkpoint.json",
+    )
     checkpoint = torch.load(checkpoint_path, map_location=args.device, weights_only=False)
     model = MemoryEC.from_config(checkpoint["model_config"]).to(args.device)
     model.load_state_dict(checkpoint["model_state"], strict=True)
@@ -289,10 +271,9 @@ def run_seed(
     )
     del model
 
-    seed_dir = run_dir / f"seed_{seed}"
     fold_rows, prediction_rows = evaluate_svm(features, subjects, seed, args)
     write_csv(seed_dir / "subject_predictions.csv", prediction_rows)
-    return fold_rows, prediction_rows
+    return fold_rows
 
 
 def main(args: argparse.Namespace | None = None) -> None:
@@ -312,7 +293,7 @@ def main(args: argparse.Namespace | None = None) -> None:
         print(f"Output already exists; saving this repeat to: {run_dir}", flush=True)
 
     subjects = collect_subjects(ROI_DIR, PHENOTYPE_PATH)
-    scenes = simulation_transfer.all_simulation_scenes()
+    scenes = all_simulation_scenes()
     if len(subjects) < DEFAULT_CLASSIFIER_CONFIG.outer_folds:
         raise ValueError(
             f"Only {len(subjects)} labeled subjects for "
@@ -330,14 +311,7 @@ def main(args: argparse.Namespace | None = None) -> None:
             },
             "site_count": len({subject["site"] for subject in subjects}),
             "training_parameters": {
-                key: getattr(args, key)
-                for key in (
-                    "hidden_dim", "memory_slots", "attention_heads", "dropout",
-                    "learning_rate", "batch_size", "epochs", "checkpoint_selection",
-                    "patience", "min_delta", "lambda_memory", "max_lag",
-                    "interaction_dim", "interaction_lags", "use_temporal_smoothing",
-                    "smoothing_prob", "smoothing_min", "smoothing_max",
-                )
+                key: getattr(args, key) for key in TRAINING_ARGUMENT_KEYS
             },
             "classification_parameters": {
                 "roi_count": ROI_COUNT,
@@ -355,35 +329,9 @@ def main(args: argparse.Namespace | None = None) -> None:
         },
         run_dir / "config.json",
     )
-    print(
-        "Parameters: "
-        + json.dumps(
-            {
-                "seeds": args.seeds,
-                "memory_slots": args.memory_slots,
-                "hidden_dim": args.hidden_dim,
-                "checkpoint_selection": args.checkpoint_selection,
-                "smoothing": args.use_temporal_smoothing,
-                "outer_folds": DEFAULT_CLASSIFIER_CONFIG.outer_folds,
-                "inner_folds": DEFAULT_CLASSIFIER_CONFIG.inner_folds,
-                "svm_kernel": "rbf",
-                "svm_gamma": "scale",
-                "svm_c": list(DEFAULT_CLASSIFIER_CONFIG.c_values),
-                "subjects": len(subjects),
-                "sites": len({subject['site'] for subject in subjects}),
-            },
-            ensure_ascii=False,
-        ),
-        flush=True,
-    )
-
     all_fold_rows = []
-    for seed_index, seed in enumerate(args.seeds, start=1):
-        print(
-            f"\nSeed {seed_index}/{len(args.seeds)} (seed={seed})",
-            flush=True,
-        )
-        fold_rows, _ = run_seed(args, seed_index, seed, subjects, scenes, run_dir)
+    for seed in args.seeds:
+        fold_rows = run_seed(args, seed, subjects, scenes, run_dir)
         print_fold_summary(seed, fold_rows)
         all_fold_rows.extend(fold_rows)
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import shutil
 import sys
 from pathlib import Path
 
@@ -14,24 +13,20 @@ import numpy as np
 import torch
 
 from MemoryEC.data.real.loader import load_mtlnet
-from MemoryEC.data.simulation.loader import SPLITS_PATH, load_splits, make_dataloader
 from MemoryEC.model.memory_ec import MemoryEC
-from MemoryEC.train import resolve_device, run_epoch
-from MemoryEC.utils.augmentation import build_temporal_smoothing
-from MemoryEC.utils import adaptive_threshold, configure_determinism, print_run_parameters, save_json, set_seed, zero_diagonal
+from MemoryEC.pretrain import (
+    TRAINING_ARGUMENT_KEYS,
+    add_pretraining_arguments,
+    all_simulation_scenes,
+    train_or_reuse,
+)
+from MemoryEC.train import resolve_device
+from MemoryEC.utils import adaptive_threshold, configure_determinism, save_json, zero_diagonal
 
 
 ROOT = Path(__file__).resolve().parent
 OUTPUTS = ROOT / "outputs" / "real"
 MODEL_NAME = "MemoryEC"
-TRAIN_KEYS = (
-    "hidden_dim", "memory_slots", "attention_heads",
-    "dropout", "learning_rate", "batch_size", "epochs", "lambda_memory",
-    "max_lag", "interaction_dim", "interaction_lags",
-    "checkpoint_selection", "patience", "min_delta",
-    "use_temporal_smoothing", "smoothing_prob", "smoothing_min", "smoothing_max",
-)
-
 
 def write_csv(rows: list[dict], path: Path) -> None:
     if not rows:
@@ -53,108 +48,11 @@ def experiment_name(args: argparse.Namespace) -> str:
     return name
 
 
-def selected_hemispheres(value: str) -> tuple[str, ...]:
-    return ("left", "right") if value == "both" else (value,)
-
-
 def load_checkpoint(path: Path, device: str) -> MemoryEC:
     checkpoint = torch.load(path, map_location=device, weights_only=False)
     model = MemoryEC.from_config(checkpoint["model_config"]).to(device)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     return model
-
-
-def checkpoint_path(repeat_dir: Path, selection: str) -> Path:
-    return repeat_dir / f"{MODEL_NAME}_{selection}.pt"
-
-
-def all_simulation_scenes() -> list[str]:
-    splits = load_splits(SPLITS_PATH)
-    return [scene for split in ("train", "val", "test") for scene in splits[split]["scenes"]]
-
-
-def train_full_simulation(
-    args: argparse.Namespace,
-    repeat: int,
-    seed: int,
-    repeat_dir: Path,
-    scenes: list[str],
-) -> None:
-    set_seed(seed)
-    device = torch.device(args.device)
-    loader = make_dataloader(
-        "train",
-        batch_size=args.batch_size,
-        seed=seed,
-        permute_rois=True,
-        balanced=False,
-        scenes=scenes,
-    )
-    model = MemoryEC(
-        model_type=MODEL_NAME,
-        hidden_dim=args.hidden_dim,
-        memory_slots=args.memory_slots,
-        attention_heads=args.attention_heads,
-        dropout=args.dropout,
-        max_lag=args.max_lag,
-        interaction_dim=args.interaction_dim,
-        interaction_lags=args.interaction_lags,
-    ).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=args.learning_rate,
-        weight_decay=1e-3,
-    )
-    temporal_smoothing = build_temporal_smoothing(
-        args,
-        seed,
-        device,
-    )
-    selected_path = checkpoint_path(repeat_dir, args.checkpoint_selection)
-    best_loss = float("inf")
-    best_epoch = 0
-    stale_epochs = 0
-    for epoch in range(1, args.epochs + 1):
-        if hasattr(loader.batch_sampler, "set_epoch"):
-            loader.batch_sampler.set_epoch(epoch)
-        train_loss, train_metrics = run_epoch(
-            model,
-            loader,
-            device,
-            optimizer,
-            args.lambda_memory,
-            True,
-            temporal_smoothing,
-        )
-        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
-            print(
-                f"repeat={repeat:02d} epoch={epoch:03d} train_loss={train_loss:.4f} "
-                f"loss_edge={train_metrics['loss_edge']:.4f}",
-                flush=True,
-            )
-        save_checkpoint = epoch == args.epochs
-        if args.checkpoint_selection == "best":
-            if train_loss < best_loss - args.min_delta:
-                best_loss = train_loss
-                best_epoch = epoch
-                stale_epochs = 0
-                save_checkpoint = True
-            else:
-                save_checkpoint = False
-                stale_epochs += 1
-                if stale_epochs >= args.patience:
-                    print(
-                        f"repeat={repeat:02d} early_stop epoch={epoch:03d} "
-                        f"best_epoch={best_epoch:03d} best_loss={best_loss:.4f}",
-                        flush=True,
-                    )
-                    break
-        if save_checkpoint:
-            torch.save({
-                "model_state": model.state_dict(),
-                "model_config": model.config(),
-                "epoch": epoch,
-            }, selected_path)
 
 
 def infer_mtlnet_subjects(
@@ -206,15 +104,12 @@ def infer_repeat(
     directory: Path,
     args: argparse.Namespace,
     repeat: int,
+    selected_path: Path,
 ) -> None:
-    selected_path = checkpoint_path(
-        directory / f"repeat_{repeat:02d}",
-        args.checkpoint_selection,
-    )
     model = load_checkpoint(selected_path, args.device)
     inference_dir = directory / f"repeat_{repeat:02d}"
     inference_dir.mkdir(parents=True, exist_ok=True)
-    for side in selected_hemispheres(args.hemisphere):
+    for side in ("left", "right"):
         subject_probability, group_probability, reference, roi_names, _ = infer_mtlnet_subjects(
             model, side, args
         )
@@ -231,57 +126,20 @@ def infer_repeat(
         )
 
 
-def infer_all_repeats(directory: Path, args: argparse.Namespace) -> None:
-    for repeat, seed in enumerate(args.seeds, 1):
-        print(
-            f"\nRepeat {repeat}/{len(args.seeds)}, seed={seed}: "
-            "model frozen for MTLnet inference",
-            flush=True,
-        )
-        infer_repeat(directory, args, repeat)
-
-
 def config(args: argparse.Namespace) -> dict:
-    scenes = all_simulation_scenes()
     return {
         "seeds": args.seeds,
         "training": {
-            **{key: getattr(args, key) for key in TRAIN_KEYS},
-            "weight_decay": 1e-3, "memory_temperature": 1.0,
-            "query_mode": "hybrid", "decoder_mode": "relation_heads",
+            key: getattr(args, key) for key in TRAINING_ARGUMENT_KEYS
         },
-        "simulation_scenes": scenes,
         "ratio": args.ratio,
     }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--hemisphere", choices=("left", "right", "both"), default="both")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42])
-
-    parser.add_argument("--hidden-dim", type=int, default=64) #64
-    parser.add_argument("--memory-slots", type=int, default=128) #128
-    parser.add_argument("--attention-heads", type=int, default=2)
-    parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--learning-rate", type=float, default=0.001)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=500) #300
-    parser.add_argument("--checkpoint-selection", choices=("final", "best"), default="best")
-    parser.add_argument("--patience", type=int, default=20)
-    parser.add_argument("--min-delta", type=float, default=1e-5)
-    parser.add_argument("--lambda-memory", type=float, default=0.3) #0.3
+    add_pretraining_arguments(parser)
     parser.add_argument("--ratio", type=float, default=0.3)
-
-    parser.add_argument("--max-lag", type=int, default=5)
-    parser.add_argument("--interaction-dim", type=int, default=16) #16
-    parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
-
-    parser.add_argument("--use-temporal-smoothing", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--smoothing-prob", type=float, default=0.4) #0.4
-    parser.add_argument("--smoothing-min", type=float, default=0.15) #0.15
-    parser.add_argument("--smoothing-max", type=float, default=0.35) #0.35
     return parser.parse_args(argv)
 
 
@@ -289,26 +147,30 @@ def main(args: argparse.Namespace | None = None) -> None:
     args = args or parse_args()
     configure_determinism()
     args.device = str(resolve_device(args.device))
-    print_run_parameters(args)
-    directory = OUTPUTS / experiment_name(args)
-    config_path = directory / "config.json"
-    expected_config = config(args)
-
-    if directory.exists():
-        shutil.rmtree(directory)
+    base_directory = OUTPUTS / experiment_name(args)
+    directory = base_directory
+    run_index = 2
+    while directory.exists():
+        directory = base_directory.with_name(f"{base_directory.name}_run{run_index:02d}")
+        run_index += 1
     directory.mkdir(parents=True)
-    save_json(expected_config, config_path)
-    scenes = expected_config["simulation_scenes"]
-    for repeat, seed in enumerate(expected_config["seeds"], 1):
+    expected_config = config(args)
+    save_json(expected_config, directory / "config.json")
+    scenes = all_simulation_scenes()
+    for repeat, seed in enumerate(args.seeds, 1):
         repeat_dir = directory / f"repeat_{repeat:02d}"
         repeat_dir.mkdir(parents=True)
         print(
             f"\nRepeat {repeat}/{len(args.seeds)}, seed={seed}: "
-            f"training on all {len(scenes)} simulation scenes",
+            f"preparing shared simulation checkpoint",
             flush=True,
         )
-        train_full_simulation(args, repeat, seed, repeat_dir, scenes)
-    infer_all_repeats(directory, args)
+        selected_path = train_or_reuse(args, seed, scenes)
+        save_json(
+            {"seed": seed, "checkpoint": str(selected_path.resolve())},
+            repeat_dir / "checkpoint.json",
+        )
+        infer_repeat(directory, args, repeat, selected_path)
 
 
 if __name__ == "__main__":
