@@ -61,11 +61,7 @@ def add_pretraining_arguments(parser: argparse.ArgumentParser) -> argparse.Argum
     parser.add_argument("--max-lag", type=int, default=5)
     parser.add_argument("--interaction-dim", type=int, default=16)
     parser.add_argument("--interaction-lags", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument(
-        "--use-temporal-smoothing",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
+    parser.add_argument("--use-temporal-smoothing", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--smoothing-prob", type=float, default=0.4)
     parser.add_argument("--smoothing-min", type=float, default=0.15)
     parser.add_argument("--smoothing-max", type=float, default=0.35)

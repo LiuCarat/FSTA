@@ -17,7 +17,9 @@ venv/
 
 # Generated experiment outputs and model checkpoints
 out/
+output/
 outputs/
+MemoryEC/baseline/**/results/
 PR_EC/outputs/
 MemoryEC/outputs
 *.pt
