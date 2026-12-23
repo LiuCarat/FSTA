@@ -62,3 +62,18 @@ python MemoryEC/efficiency/total_time.py --source-efficiency MemoryEC/efficiency
 ```
 
 The first command is the expensive formal GPU run and is intentionally not started by the agent. The second command can be rerun safely after interruption; it preserves `N/A` for incomplete seed-method combinations. Cross-network totals can be generated from the existing complete `outputs/simulation` records immediately.
+
+## FSTA-EC timing audit
+
+The FSTA-EC adapter now places its baseline run artifacts under the selected efficiency `--output-dir` and rejects a completed baseline artifact that has no matching efficiency row. This prevents a baseline-internal resume from being mistaken for fresh training.
+
+Run the requested seed-42 audit from fresh initialization, externally timed with GNU `time`:
+
+```bash
+/usr/bin/time -v python MemoryEC/efficiency/fsta_audit.py \
+  --seed 42 --gpu-id 0 \
+  --scenes Network1_amp Network4_amp Network9_amp_amp \
+  --output-dir MemoryEC/efficiency/outputs/fsta_audit_rtx5090_seed42
+```
+
+The audit requires an RTX 5090 and a new/empty output directory. It verifies 301 epoch rows and counts actual optimizer steps (expected 602 per scene: two subject batches per epoch at batch size 32). `run_scene_seconds_including_postprocess` is the synchronized internal duration for the unchanged baseline training call; `total_runtime_internal_seconds` also includes per-scene data loading and setup. EC post-processing is separately instrumented for epoch-wise aggregation, thresholding, and metrics. FSTA-EC computes attention during each training forward pass, so that inseparable model-forward and device-to-host score-copy time remains in training rather than being falsely labeled as a standalone inference stage. `/usr/bin/time -v` reports whole-process wall time, which additionally includes interpreter startup/imports and cross-scene setup/teardown.

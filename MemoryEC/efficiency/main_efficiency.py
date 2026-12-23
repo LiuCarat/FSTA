@@ -489,7 +489,8 @@ def _run_fsta(args: argparse.Namespace, store: EfficiencyStore) -> None:
                 data_root=module.REPO_ROOT / "dataset",
                 config_digests=set(),
             )
-            scene_output = ROOT / "outputs" / "profile_artifacts" / "FSTA-EC" / f"seed_{seed}" / scene
+            scene_output = (store.output / "profile_artifacts" / "FSTA-EC"
+                            / f"seed_{seed}" / scene)
             scene_output.mkdir(parents=True, exist_ok=True)
             requested = {
                 "scenes": {scene_map[scene]: [scene]}, "runs": 1, "epochs": 301,
@@ -501,6 +502,14 @@ def _run_fsta(args: argparse.Namespace, store: EfficiencyStore) -> None:
             }
             digest, digests = module.prepare_output_config(scene_output, requested)
             options.config_digest, options.config_digests = digest, digests
+            existing_runs = module.complete_runs(
+                scene_output, options.epochs, scene, seed, digests, options.runs
+            )
+            if existing_runs:
+                raise RuntimeError(
+                    "FSTA-EC artifact exists without a matching efficiency record; "
+                    f"refusing to report a cached run as a fresh timing: {scene_output}"
+                )
             model_options = argparse.Namespace(
                 nodes_num=data.shape[2], time_num=data.shape[1], d_model=16, d_inner_hid=64,
                 d_k=8, d_v=8, n_head=2, alpha_sp=0.8, soft_threshold=0.5,
