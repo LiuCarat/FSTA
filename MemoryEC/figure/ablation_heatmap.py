@@ -8,7 +8,7 @@ Scores are signed absolute-unit differences (percentage points for scores,
 original units for SHD), positive values favor the full model. Cell labels
 are black, uniformly normal weight, without bold winners.
 
-Run: python ablation_four_metrics_compact.py
+Run: python ablation_heatmap_key_tight.py
 Dependencies: numpy, matplotlib.
 """
 from pathlib import Path
@@ -324,7 +324,9 @@ def draw(output_dir, signed):
     fig = plt.figure(figsize=(7.8, 6.65), facecolor="white")
     outer = fig.add_gridspec(2, 2, left=0.045, right=0.988, top=0.925,
                              bottom=0.205, wspace=0.13, hspace=0.30)
-    plot_key(fig.add_axes([0.045, 0.045, 0.943, 0.105]))
+    # Move the key closer to the lower color bars and reduce its row spacing.
+    # The heatmaps, colors, fonts and panel positions are unchanged.
+    plot_key(fig.add_axes([0.045, 0.090, 0.943, 0.075]))
     rows, cols = len(METHODS)-1, len(NETWORKS)
 
     for k, (metric, direction, bounds, ticks, span) in enumerate(SPECS):
@@ -390,7 +392,7 @@ def draw(output_dir, signed):
         cb.outline.set_linewidth(0.6)
 
     output_dir.mkdir(parents=True,exist_ok=True)
-    stem="ablation_four_metrics_compact" if signed else "ablation_four_metrics_compact_raw"
+    stem="ablation_heatmap_key_tight" if signed else "ablation_heatmap_key_tight_raw"
     fig.savefig(output_dir/f"{stem}.png",dpi=300,bbox_inches="tight",pad_inches=0.055,
                 facecolor="white")
     fig.savefig(output_dir/f"{stem}.pdf",bbox_inches="tight",pad_inches=0.055,
